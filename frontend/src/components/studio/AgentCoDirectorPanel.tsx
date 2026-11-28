@@ -49,6 +49,12 @@ export function AgentCoDirectorPanel() {
   const queryClient = useQueryClient();
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [mode, setMode] = useState<"COPILOT" | "AUTONOMOUS">("COPILOT");
+  const [brain, setBrain] = useState<"local_llm" | "cloud">("local_llm");
+  const [lastBrainInfo, setLastBrainInfo] = useState<{
+    activeBrain?: string;
+    model?: string;
+    tokPerSec?: number | null;
+  } | null>(null);
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [approvingId, setApprovingId] = useState<string | null>(null);
@@ -85,6 +91,7 @@ export function AgentCoDirectorPanel() {
           sessionId: activeSessionId,
           message: text,
           mode,
+          brain,
         }),
       });
       const body = await res.json();
@@ -92,6 +99,11 @@ export function AgentCoDirectorPanel() {
         toast.error(body.error || "Agent request failed");
         return;
       }
+      setLastBrainInfo({
+        activeBrain: body.activeBrain,
+        model: body.model,
+        tokPerSec: body.tokPerSec ?? null,
+      });
       if (body.sessionId) setSessionId(body.sessionId);
       await refetch();
       queryClient.invalidateQueries({ queryKey: ["batch-jobs"] });
@@ -146,6 +158,37 @@ export function AgentCoDirectorPanel() {
         </div>
 
         <div className="flex items-center gap-1.5">
+          <div className="inline-flex rounded border border-zinc-800 bg-zinc-950 p-0.5 text-[10px]">
+            <button
+              type="button"
+              onClick={() => setBrain("local_llm")}
+              title="Run on Local Qwen3.8-27B (2×T4 · automatic Vault Cloud fallback)"
+              className={`rounded px-1.5 py-0.5 font-medium transition ${
+                brain === "local_llm"
+                  ? "bg-violet-600/85 text-white"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              Local 27B
+            </button>
+            <button
+              type="button"
+              onClick={() => setBrain("cloud")}
+              title="Run directly via Vault Cloud provider"
+              className={`rounded px-1.5 py-0.5 font-medium transition ${
+                brain === "cloud"
+                  ? "bg-cyan-600/85 text-white"
+                  : "text-zinc-400 hover:text-white"
+              }`}
+            >
+              Cloud
+            </button>
+          </div>
+          {lastBrainInfo?.tokPerSec ? (
+            <span className="hidden rounded border border-violet-500/30 bg-violet-950/30 px-1.5 py-0.5 font-mono text-[9px] text-violet-200 sm:inline">
+              {lastBrainInfo.tokPerSec.toFixed(1)} t/s
+            </span>
+          ) : null}
           <button
             type="button"
             onClick={() => setMode((m) => (m === "COPILOT" ? "AUTONOMOUS" : "COPILOT"))}

@@ -3,6 +3,7 @@ import type { PublicVmInstance } from "@/lib/orchestrator/vm-helpers";
 import { resolvePreferredVmTarget } from "@/lib/vm-select";
 import { WORKFLOW_PRESETS, type WorkflowPreset } from "@/lib/orchestrator/workflow-presets";
 import type { WorkflowBuildSpec } from "@/lib/workflow/compiler";
+import type { ImageRenderReceiptV1 } from "@/types/media-contract";
 
 export interface ActiveStreamState {
   target: string;
@@ -29,6 +30,7 @@ export interface GeneratedOutput {
   previewUrl: string;
   target?: string;
   jobId?: string;
+  receipt?: ImageRenderReceiptV1 | null;
 }
 
 export interface StudioFormState {

@@ -441,14 +441,14 @@ export async function pickBestOnlineVmForProfile(
     const vm = await prisma.vmInstance.findUnique({
       where: { userId_target: { userId, target: explicitTarget } },
     });
-    if (!vm || vm.status !== "ONLINE" || !vm.publicUrl) {
+    if (!vm || vm.status !== "ONLINE") {
       throw new Error(`Target GPU '${explicitTarget}' is not ONLINE.`);
     }
     return vm;
   }
 
   const onlineVms = await prisma.vmInstance.findMany({
-    where: { userId, status: "ONLINE", publicUrl: { not: "" } },
+    where: { userId, status: "ONLINE" },
   });
 
   const comfyVms = onlineVms.filter(
@@ -462,6 +462,9 @@ export async function pickBestOnlineVmForProfile(
     const aExact = a.workerProfile === targetProfile ? 1 : 0;
     const bExact = b.workerProfile === targetProfile ? 1 : 0;
     if (aExact !== bExact) return bExact - aExact;
+    const aTunnel = a.publicUrl ? 1 : 0;
+    const bTunnel = b.publicUrl ? 1 : 0;
+    if (aTunnel !== bTunnel) return bTunnel - aTunnel;
     return (a.vramUsedGb ?? 99) - (b.vramUsedGb ?? 99);
   });
 

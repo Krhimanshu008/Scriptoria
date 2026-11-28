@@ -31,6 +31,7 @@ import {
   CANONICAL_LLM_PRESET_ID,
   CANONICAL_LLM_PROFILE_ID,
 } from "@/lib/llm/llm-model-presets";
+import { getImagePacksForProfile } from "@/lib/catalog/image-model-packs";
 import {
   Dialog,
   DialogContent,
@@ -353,6 +354,29 @@ export function KaggleVmLauncherDialog({
       await refreshCluster();
     } finally {
       setTogglingAutoloadAlias(null);
+    }
+  }
+
+  async function triggerBuildComfyDataset(acc: EnrichedKaggleAccount, profileId: string) {
+    setBuildingDatasetAlias(acc.alias);
+    try {
+      const res = await fetch(`/api/vm/${encodeURIComponent(acc.primaryTarget)}/build-fastboot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ profileId }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(body.error || "Failed queueing 0-GPU Comfy Env builder");
+        return;
+      }
+      if (typeof body.url === "string") {
+        setDatasetBuildUrls((prev) => ({ ...prev, [acc.alias]: body.url }));
+      }
+      toast.success("Queued 0-GPU Comfy FastBoot Env build! Save Output -> New Dataset when finished.");
+      await refreshCluster();
+    } finally {
+      setBuildingDatasetAlias(null);
     }
   }
 
@@ -886,7 +910,7 @@ export function KaggleVmLauncherDialog({
                                 : `+ ${suggestedQwenSlug}`}
                             </button>
                           )}
-                          {isLlmMode && (
+                          {isLlmMode ? (
                             <button
                               type="button"
                               disabled={buildingDatasetAlias === acc.alias}
@@ -901,6 +925,42 @@ export function KaggleVmLauncherDialog({
                               )}
                               + Build 0-GPU Dataset
                             </button>
+                          ) : (
+                            <>
+                              {acc.username &&
+                                !acc.kaggleDatasets.includes(`${acc.username}/scriptoria-comfy-env`) && (
+                                  <button
+                                    type="button"
+                                    disabled={savingDatasetAlias === acc.alias}
+                                    onClick={() =>
+                                      updateAccountDatasets(
+                                        acc,
+                                        [
+                                          ...acc.kaggleDatasets,
+                                          `${acc.username}/scriptoria-comfy-env`,
+                                        ].slice(0, 6)
+                                      )
+                                    }
+                                    className="h-6 rounded border border-cyan-500/35 bg-cyan-500/10 px-2 font-mono text-[10px] text-cyan-200 hover:bg-cyan-500/20"
+                                  >
+                                    + {acc.username}/scriptoria-comfy-env
+                                  </button>
+                                )}
+                              <button
+                                type="button"
+                                disabled={buildingDatasetAlias === acc.alias}
+                                onClick={() => triggerBuildComfyDataset(acc, effectiveProfile)}
+                                className="inline-flex h-6 items-center gap-1 rounded border border-indigo-500/35 bg-indigo-500/15 px-2 font-mono text-[10px] text-indigo-200 hover:bg-indigo-500/25 disabled:opacity-45"
+                                title="Run 0-GPU CPU Kaggle notebook to build reusable Comfy FastBoot dataset"
+                              >
+                                {buildingDatasetAlias === acc.alias ? (
+                                  <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                ) : (
+                                  <Zap className="h-2.5 w-2.5" />
+                                )}
+                                + Build 0-GPU Comfy Env
+                              </button>
+                            </>
                           )}
                           <form
                             onSubmit={(e) => {
@@ -936,6 +996,35 @@ export function KaggleVmLauncherDialog({
                         </div>
                       )}
                     </div>
+
+                    {/* Image Model Pack Footprints & Pre-Warm */}
+                    {!isLlmMode && (
+                      <div className="flex flex-wrap items-center gap-1.5 border-t border-white/5 pt-1.5">
+                        <span className="text-zinc-500">Packs ({effectiveProfile}):</span>
+                        {getImagePacksForProfile(effectiveProfile)
+                          .slice(0, 3)
+                          .map((pack) => {
+                            const cachedFiles = acc.vms.flatMap(
+                              (v) => v.bootMetadata?.storageFiles || []
+                            );
+                            const cachedSet = new Set(
+                              cachedFiles.map((f) => f.name.split("/").pop()?.toLowerCase() || "")
+                            );
+                            const cachedCount = pack.slugs.filter((s) =>
+                              Array.from(cachedSet).some((fn) => fn.includes(s.split("-")[0]))
+                            ).length;
+                            return (
+                              <span
+                                key={pack.id}
+                                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300"
+                                title={pack.notes}
+                              >
+                                {pack.shortLabel} (~{pack.approxDiskGb}G · {cachedCount}/{pack.slugs.length})
+                              </span>
+                            );
+                          })}
+                      </div>
+                    )}
 
                     {buildUrl && (
                       <div className="flex items-center justify-between rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-200">

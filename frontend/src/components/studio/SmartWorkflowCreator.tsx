@@ -44,6 +44,13 @@ import {
   type PrewarmModelRef,
 } from "@/components/studio/StudioVmLauncher";
 import {
+  downscaleImageToDataUrl,
+  useImageTelemetry,
+} from "@/components/image-studio/ImageTelemetryContext";
+import { ImageRenderReceiptBar } from "@/components/image-studio/ImageRenderReceiptBar";
+import type { ImageRenderReceiptV1 } from "@/types/media-contract";
+import type { ImageStageMetrics, VlmQaResult } from "@/lib/orchestrator/vm-helpers";
+import {
   Dialog,
   DialogContent,
   DialogDescription,
@@ -165,10 +172,16 @@ export function SmartWorkflowCreator({
   const setBatchDraft = useClusterStore((s) => s.setBatchDraft);
   const recentOutputs = useClusterStore((s) => s.studio.recentOutputs);
   const updateStudio = useClusterStore((s) => s.updateStudio);
+  const storeTarget = useClusterStore((s) => s.selectedTarget);
+  const setStoreTarget = useClusterStore((s) => s.setSelectedTarget);
+  const { beginActivity, endActivity, recordRenderReceipt, recordVlmQa, autoVlmQa } =
+    useImageTelemetry();
+  const [expandingDirector, setExpandingDirector] = useState(false);
+  const [qaRunningKey, setQaRunningKey] = useState<string | null>(null);
+  const [qaResultsByKey, setQaResultsByKey] = useState<Record<string, VlmQaResult>>({});
 
-  const [target, setTarget] = useState(
-    () => onlineVms[0]?.target || bestOfflineAccount?.primaryTarget || "gpu4"
-  );
+  const target = storeTarget || onlineVms[0]?.target || bestOfflineAccount?.primaryTarget || "gpu4";
+  const setTarget = (t: string) => setStoreTarget(t, true);
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [bootingTarget, setBootingTarget] = useState(false);
   const [showAllGpuSlots, setShowAllGpuSlots] = useState(false);
@@ -296,7 +309,14 @@ export function SmartWorkflowCreator({
   const { data: raceJobStatus } = useQuery<{
     jobId: string;
     status: "QUEUED" | "PROCESSING" | "COMPLETED" | "FAILED";
-    outputs: Array<{ filename: string; previewUrl?: string; gdrivePath?: string; gdriveFileId?: string }>;
+    outputs: Array<{
+      filename: string;
+      previewUrl?: string;
+      gdrivePath?: string;
+      gdriveFileId?: string;
+      metrics?: ImageStageMetrics;
+      vlmQa?: VlmQaResult;
+    }>;
     errorMessage?: string | null;
   }>({
     queryKey: ["creator-race-job", raceJobId],
@@ -312,6 +332,74 @@ export function SmartWorkflowCreator({
     },
   });
 
+  async function handleDirectorExpand() {
+    if (!prompt.trim() || expandingDirector) return;
+    setExpandingDirector(true);
+    const actId = beginActivity({ label: "Director Expand (Qwen3.8-27B)", kind: "director" });
+    try {
+      const res = await fetch("/api/image-studio/director-expand", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "single_shot",
+          rawIdea: prompt,
+          preferredPipeline: pipeline,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Director expansion failed");
+        return;
+      }
+      const s = data.shot as Record<string, unknown>;
+      if (typeof s.prompt === "string" && s.prompt) setPrompt(s.prompt);
+      if (typeof s.negativePrompt === "string") setNegativePrompt(s.negativePrompt);
+      if (typeof s.width === "number") setWidth(s.width);
+      if (typeof s.height === "number") setHeight(s.height);
+      if (typeof s.steps === "number") setSteps(s.steps);
+      if (typeof s.cfg === "number") setCfg(s.cfg);
+      toast.success(
+        `Compiled shot via ${data.llmMeta?.model || "Director"} (${
+          data.llmMeta?.rawDecodeTokPerSec ? `${data.llmMeta.rawDecodeTokPerSec} t/s` : "Cloud"
+        })`
+      );
+    } finally {
+      endActivity(actId);
+      setExpandingDirector(false);
+    }
+  }
+
+  async function runVlmQaForOutput(key: string, previewUrl: string, jobId?: string) {
+    setQaRunningKey(key);
+    const actId = beginActivity({ label: "VLM QA Inspection", kind: "vlm_qa" });
+    try {
+      const imageDataUrl = await downscaleImageToDataUrl(previewUrl, 896).catch(() => undefined);
+      const res = await fetch("/api/image-studio/vlm-qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl,
+          previewUrl,
+          prompt,
+          negativePrompt,
+          jobId,
+          imagePodTarget: target,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "VLM QA failed");
+        return;
+      }
+      setQaResultsByKey((prev) => ({ ...prev, [key]: data.qa }));
+      recordVlmQa(data.qa);
+      toast.success(`VLM QA: ${data.qa.overallScore}/100 (${data.qa.evaluatedBy})`);
+    } finally {
+      endActivity(actId);
+      setQaRunningKey(null);
+    }
+  }
+
   // Append finished renders into shared session filmstrip cleanly
   useEffect(() => {
     const completedBatches = [
@@ -325,18 +413,42 @@ export function SmartWorkflowCreator({
     const additions = completedBatches.flatMap((j) =>
       (j.data?.outputs || [])
         .filter((o) => !seenKeys.has(`${j.id}:${o.filename}`))
-        .map((o) => ({
-          filename: o.filename,
-          gdriveFileId: o.gdriveFileId || "",
-          gdrivePath: o.gdrivePath || "",
-          previewUrl: o.previewUrl || "",
-          target: j.tgt,
-          jobId: j.id || undefined,
-        }))
+        .map((o) => {
+          const rec: ImageRenderReceiptV1 = {
+            resolution: `${width}×${height}`,
+            steps,
+            cfg,
+            checkpoint: baseModel || pipeline,
+            target: j.tgt,
+            metrics: (o as { metrics?: ImageStageMetrics }).metrics ?? null,
+            vlmQa: (o as { vlmQa?: VlmQaResult }).vlmQa ?? null,
+          };
+          recordRenderReceipt(rec);
+          return {
+            filename: o.filename,
+            gdriveFileId: o.gdriveFileId || "",
+            gdrivePath: o.gdrivePath || "",
+            previewUrl: o.previewUrl || "",
+            target: j.tgt,
+            jobId: j.id || undefined,
+            receipt: rec,
+          };
+        })
     );
     if (additions.length > 0) {
       updateStudio({ recentOutputs: [...additions, ...current].slice(0, 18) });
+      if (autoVlmQa && additions[0]?.previewUrl) {
+        const firstOut = additions[0];
+        void Promise.resolve().then(() =>
+          runVlmQaForOutput(
+            `${firstOut.jobId}:${firstOut.filename}`,
+            firstOut.previewUrl,
+            firstOut.jobId
+          )
+        );
+      }
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeJobId, activeJobStatus, raceJobId, raceJobStatus, target, updateStudio]);
 
   // Fetch cached models on currently selected ONLINE VM (including headless heartbeat telemetry)
@@ -1043,7 +1155,22 @@ export function SmartWorkflowCreator({
           ) : (
             <>
               <div className="space-y-1">
-                <Label className="text-[11px]">Positive Prompt</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-[11px]">Positive Prompt</Label>
+                  <button
+                    type="button"
+                    disabled={expandingDirector || !prompt.trim()}
+                    onClick={handleDirectorExpand}
+                    className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-950/35 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-900/40 disabled:opacity-45"
+                  >
+                    {expandingDirector ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-2.5 w-2.5" />
+                    )}
+                    Director Expand (Qwen3.8-27B)
+                  </button>
+                </div>
                 <textarea
                   rows={2}
                   value={prompt}
@@ -1287,29 +1414,59 @@ export function SmartWorkflowCreator({
                         )}
                         {st.status === "COMPLETED" && st.outputs?.length > 0 && (
                           <div className="grid grid-cols-1 gap-2 pt-1">
-                            {st.outputs.map((out, idx) => (
-                              <div key={idx} className="space-y-1">
-                                {out.previewUrl ? (
-                                  <div className="relative group">
-                                    {/* eslint-disable-next-line @next/next/no-img-element */}
-                                    <img
-                                      src={out.previewUrl}
-                                      alt={out.filename}
-                                      className="max-h-72 w-full rounded border border-zinc-800 object-contain bg-black/40"
+                            {st.outputs.map((out, idx) => {
+                              const outKey = `${st.jobId}:${out.filename}`;
+                              const outRec: ImageRenderReceiptV1 = {
+                                resolution: `${width}×${height}`,
+                                steps,
+                                cfg,
+                                checkpoint: baseModel || pipeline,
+                                target: jobEntry.label,
+                                metrics: (out as { metrics?: ImageStageMetrics }).metrics ?? null,
+                                vlmQa:
+                                  qaResultsByKey[outKey] ??
+                                  (out as { vlmQa?: VlmQaResult }).vlmQa ??
+                                  null,
+                              };
+                              return (
+                                <div key={idx} className="space-y-1">
+                                  {out.previewUrl ? (
+                                    <div className="relative group">
+                                      {/* eslint-disable-next-line @next/next/no-img-element */}
+                                      <img
+                                        src={out.previewUrl}
+                                        alt={out.filename}
+                                        className="max-h-72 w-full rounded border border-zinc-800 object-contain bg-black/40"
+                                      />
+                                      <a
+                                        href={out.previewUrl}
+                                        download={out.filename}
+                                        className="absolute bottom-2 right-2 hidden items-center gap-1 rounded bg-black/75 px-2 py-1 text-[10px] text-white group-hover:inline-flex"
+                                      >
+                                        <Download className="h-3 w-3" /> Save
+                                      </a>
+                                    </div>
+                                  ) : (
+                                    <span className="font-mono text-[10px]">Generated: {out.filename}</span>
+                                  )}
+                                  {out.previewUrl && (
+                                    <ImageRenderReceiptBar
+                                      receipt={outRec}
+                                      onLockSeed={(s) => updateStudio({ seed: s })}
+                                      qaRunning={qaRunningKey === outKey}
+                                      onRunVlmQa={() =>
+                                        runVlmQaForOutput(outKey, out.previewUrl!, st.jobId)
+                                      }
+                                      onRerollWithVlmFix={(fixPrompt, fixNeg) => {
+                                        setPrompt(fixPrompt);
+                                        if (fixNeg) setNegativePrompt(fixNeg);
+                                        void runCreatorAction("compile_and_run");
+                                      }}
                                     />
-                                    <a
-                                      href={out.previewUrl}
-                                      download={out.filename}
-                                      className="absolute bottom-2 right-2 hidden items-center gap-1 rounded bg-black/75 px-2 py-1 text-[10px] text-white group-hover:inline-flex"
-                                    >
-                                      <Download className="h-3 w-3" /> Save
-                                    </a>
-                                  </div>
-                                ) : (
-                                  <span className="font-mono text-[10px]">Generated: {out.filename}</span>
-                                )}
-                              </div>
-                            ))}
+                                  )}
+                                </div>
+                              );
+                            })}
                           </div>
                         )}
                       </div>

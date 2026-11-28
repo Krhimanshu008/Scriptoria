@@ -5,6 +5,7 @@ import { ensureDbSchemaReady } from "@/lib/db/ensure-schema";
 import { ensureModelReadyOnVm } from "@/lib/catalog/ensure-helper";
 import { ComfyClient } from "@/lib/orchestrator/comfy-client";
 import { appendSystemLog } from "@/lib/logs/logger";
+import { enqueueHeadlessBatchJobForStudio } from "@/lib/batch/studio-headless";
 import {
   compileStandaloneMediaRequest,
   pickBestOnlineVmForProfile,
@@ -102,6 +103,41 @@ export async function POST(req: NextRequest) {
     const height = Number(compiled.resolvedInputs.height ?? 1024);
     const steps = Number(compiled.resolvedInputs.steps ?? 24);
     const cfg = Number(compiled.resolvedInputs.cfg ?? 6.0);
+
+    // Safe Headless VMs (!vm.publicUrl) pull jobs via /api/v1/workers/claim
+    if (!vm.publicUrl) {
+      const queued = await enqueueHeadlessBatchJobForStudio({
+        userId: auth.userId,
+        vm,
+        title: body.title || compiled.promptSummary.slice(0, 80),
+        prompt: compiled.promptSummary,
+        negativePrompt: String(compiled.resolvedInputs.negativePrompt || ""),
+        checkpoint: compiled.baseCheckpoint,
+        width: Number.isFinite(width) ? width : 1024,
+        height: Number.isFinite(height) ? height : 1024,
+        steps: Number.isFinite(steps) ? steps : 24,
+        cfg: Number.isFinite(cfg) ? cfg : 6.0,
+        seed,
+        workerProfile: compiled.targetProfile,
+        requiredModels: compiled.requiredModels,
+        graph: compiled.graph,
+      });
+
+      const responsePayload: MediaJobResultV1 = {
+        version: "1.0",
+        jobId: queued.jobId,
+        batchId: queued.batchId,
+        taskId: queued.taskId,
+        status: "PROCESSING",
+        target: vm.target,
+        workerProfile: vm.workerProfile,
+        workflowSlug: compiled.workflowSlug,
+        artifacts: [],
+        warnings: compiled.warnings,
+        statusUrl: `/api/v1/render/${encodeURIComponent(queued.jobId)}`,
+      };
+      return NextResponse.json(responsePayload);
+    }
 
     const job = await prisma.job.create({
       data: {

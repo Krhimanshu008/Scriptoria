@@ -31,20 +31,26 @@ export async function GET(
           strategy: batch.strategyJson ? JSON.parse(batch.strategyJson) : null,
           createdAt: batch.createdAt.toISOString(),
           updatedAt: batch.updatedAt.toISOString(),
-          tasks: batch.tasks.map((t) => ({
-            id: t.id,
-            sequenceIndex: t.sequenceIndex,
-            stageIndex: t.stageIndex,
-            sceneKey: t.sceneKey,
-            trackType: t.trackType,
-            workerProfile: t.workerProfile,
-            baseCheckpoint: t.baseCheckpoint,
-            assignedTarget: t.assignedTarget,
-            status: t.status,
-            durationMs: t.durationMs,
-            outputs: t.outputFilesJson ? JSON.parse(t.outputFilesJson) : [],
-            errorMessage: t.errorMessage,
-          })),
+          tasks: batch.tasks.map((t) => {
+            const outputs = t.outputFilesJson ? JSON.parse(t.outputFilesJson) : [];
+            const firstOut = Array.isArray(outputs) ? outputs[0] : null;
+            return {
+              id: t.id,
+              sequenceIndex: t.sequenceIndex,
+              stageIndex: t.stageIndex,
+              sceneKey: t.sceneKey,
+              trackType: t.trackType,
+              workerProfile: t.workerProfile,
+              baseCheckpoint: t.baseCheckpoint,
+              assignedTarget: t.assignedTarget,
+              status: t.status,
+              durationMs: t.durationMs,
+              metrics: firstOut?.metrics ?? null,
+              vlmQa: firstOut?.vlmQa ?? null,
+              outputs,
+              errorMessage: t.errorMessage,
+            };
+          }),
         },
         dispatched,
       });

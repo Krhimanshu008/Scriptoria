@@ -34,6 +34,13 @@ import {
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import {
+  downscaleImageToDataUrl,
+  useImageTelemetry,
+} from "@/components/image-studio/ImageTelemetryContext";
+import { ImageRenderReceiptBar } from "@/components/image-studio/ImageRenderReceiptBar";
+import type { ImageRenderReceiptV1 } from "@/types/media-contract";
+import type { VlmQaResult } from "@/lib/orchestrator/vm-helpers";
 import { toast } from "sonner";
 
 const SAMPLERS = ["euler_ancestral", "euler", "dpmpp_2m", "dpmpp_sde", "dpmpp_2m_sde", "uni_pc"];
@@ -65,6 +72,11 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
   const [multiGpuMode, setMultiGpuMode] = useState(false);
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [freeingVram, setFreeingVram] = useState(false);
+  const [expandingDirector, setExpandingDirector] = useState(false);
+  const [qaRunningKey, setQaRunningKey] = useState<string | null>(null);
+  const [qaResultsByKey, setQaResultsByKey] = useState<Record<string, VlmQaResult>>({});
+  const { beginActivity, endActivity, recordVlmQa, autoVlmQa, setAutoVlmQa } =
+    useImageTelemetry();
 
   const { data: vmData } = useQuery<{ vms: PublicVmInstance[] }>({
     queryKey: ["vm-status"],
@@ -305,6 +317,82 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
       });
     } finally {
       setStartingStream(false);
+    }
+  }
+
+  async function handleDirectorExpand() {
+    if (!studio.prompt.trim() || expandingDirector) return;
+    setExpandingDirector(true);
+    const actId = beginActivity({ label: "Director Expand (Qwen3.8-27B)", kind: "director" });
+    try {
+      const res = await fetch("/api/image-studio/director-expand", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          mode: "single_shot",
+          rawIdea: studio.prompt,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "Director expansion failed");
+        return;
+      }
+      const s = data.shot as Record<string, unknown>;
+      updateStudio({
+        prompt: typeof s.prompt === "string" && s.prompt ? s.prompt : studio.prompt,
+        negativePrompt:
+          typeof s.negativePrompt === "string" ? s.negativePrompt : studio.negativePrompt,
+        width: typeof s.width === "number" ? s.width : studio.width,
+        height: typeof s.height === "number" ? s.height : studio.height,
+        steps: typeof s.steps === "number" ? s.steps : studio.steps,
+        cfg: typeof s.cfg === "number" ? s.cfg : studio.cfg,
+        samplerName:
+          typeof s.samplerName === "string" && s.samplerName
+            ? s.samplerName
+            : studio.samplerName,
+        scheduler:
+          typeof s.scheduler === "string" && s.scheduler ? s.scheduler : studio.scheduler,
+      });
+      toast.success(
+        `Compiled shot via ${data.llmMeta?.model || "Director"} (${
+          data.llmMeta?.rawDecodeTokPerSec ? `${data.llmMeta.rawDecodeTokPerSec} t/s` : "Cloud"
+        })`
+      );
+    } finally {
+      endActivity(actId);
+      setExpandingDirector(false);
+    }
+  }
+
+  async function runVlmQaForOutput(key: string, previewUrl: string, jobId?: string) {
+    setQaRunningKey(key);
+    const actId = beginActivity({ label: "VLM QA Inspection", kind: "vlm_qa" });
+    try {
+      const imageDataUrl = await downscaleImageToDataUrl(previewUrl, 896).catch(() => undefined);
+      const res = await fetch("/api/image-studio/vlm-qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageDataUrl,
+          previewUrl,
+          prompt: studio.prompt,
+          negativePrompt: studio.negativePrompt,
+          jobId,
+          imagePodTarget: target,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        toast.error(data.error || "VLM QA failed");
+        return;
+      }
+      setQaResultsByKey((prev) => ({ ...prev, [key]: data.qa }));
+      recordVlmQa(data.qa);
+      toast.success(`VLM QA: ${data.qa.overallScore}/100 (${data.qa.evaluatedBy})`);
+    } finally {
+      endActivity(actId);
+      setQaRunningKey(null);
     }
   }
 
@@ -828,7 +916,22 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
               )}
 
               <div className="space-y-1">
-                <Label className="text-xs text-zinc-300">Positive Prompt</Label>
+                <div className="flex items-center justify-between">
+                  <Label className="text-xs text-zinc-300">Positive Prompt</Label>
+                  <button
+                    type="button"
+                    disabled={expandingDirector || !studio.prompt.trim()}
+                    onClick={handleDirectorExpand}
+                    className="inline-flex items-center gap-1 rounded border border-violet-500/40 bg-violet-950/35 px-2 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-900/40 disabled:opacity-45"
+                  >
+                    {expandingDirector ? (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-2.5 w-2.5" />
+                    )}
+                    Director Expand (Qwen3.8-27B)
+                  </button>
+                </div>
                 <textarea
                   rows={3}
                   value={studio.prompt}
@@ -997,6 +1100,41 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
             </>
           )}
 
+          {/* Pre-Flight VRAM Fit & Auto VLM QA Strip */}
+          {(() => {
+            const estVramGb = studio.hiresPass ? 11.4 : studio.width * studio.height > 1_200_000 ? 9.8 : 7.6;
+            const totalGb = activeVm?.vramTotalGb ?? 15;
+            const fitStatus =
+              estVramGb > totalGb - 0.8
+                ? "OVER_T4_LIMIT"
+                : estVramGb > totalGb - 2.4
+                ? "TIGHT"
+                : "SAFE";
+            return (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/70 px-2.5 py-1.5 text-[10px]">
+                <span
+                  className={`rounded border px-1.5 py-0.5 font-mono font-semibold ${
+                    fitStatus === "OVER_T4_LIMIT"
+                      ? "border-rose-500/40 bg-rose-950/35 text-rose-300"
+                      : fitStatus === "TIGHT"
+                      ? "border-amber-500/40 bg-amber-950/35 text-amber-200"
+                      : "border-emerald-500/35 bg-emerald-950/30 text-emerald-300"
+                  }`}
+                >
+                  {fitStatus} · ~{estVramGb.toFixed(1)}/{totalGb.toFixed(0)}G T4
+                </span>
+                <label className="inline-flex cursor-pointer items-center gap-1.5 text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={autoVlmQa}
+                    onChange={(e) => setAutoVlmQa(e.target.checked)}
+                  />
+                  <span>Auto VLM QA</span>
+                </label>
+              </div>
+            );
+          })()}
+
           <Button
             type="submit"
             disabled={
@@ -1155,30 +1293,67 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
                   studio.outputs.length > 1 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1"
                 }`}
               >
-                {studio.outputs.map((out) => (
-                  <div key={out.gdriveFileId || out.filename} className="flex flex-col items-center gap-2">
-                    {out.previewUrl && (
-                      /* eslint-disable-next-line @next/next/no-img-element */
-                      <img
-                        src={out.previewUrl}
-                        alt={out.filename}
-                        className="max-h-[410px] rounded-xl object-contain shadow-2xl"
-                      />
-                    )}
-                    <div className="flex items-center gap-3 text-xs text-zinc-400">
-                      <span className="max-w-[240px] truncate font-mono">{out.gdrivePath}</span>
+                {studio.outputs.map((out) => {
+                  const outKey = `${out.jobId || ""}:${out.filename}`;
+                  const outReceipt: ImageRenderReceiptV1 = out.receipt ?? {
+                    resolution: `${studio.width}×${studio.height}`,
+                    steps: studio.steps,
+                    cfg: studio.cfg,
+                    samplerName: studio.samplerName,
+                    scheduler: studio.scheduler,
+                    seed: studio.seed || undefined,
+                    checkpoint,
+                    target: out.target || target,
+                    vlmQa: qaResultsByKey[outKey] ?? null,
+                  };
+                  return (
+                    <div key={out.gdriveFileId || out.filename} className="flex flex-col items-center gap-2">
                       {out.previewUrl && (
-                        <a
-                          href={out.previewUrl}
-                          download={out.filename}
-                          className="flex items-center gap-1 text-cyan-300 hover:underline"
-                        >
-                          <Download className="h-3.5 w-3.5" /> Download
-                        </a>
+                        /* eslint-disable-next-line @next/next/no-img-element */
+                        <img
+                          src={out.previewUrl}
+                          alt={out.filename}
+                          className="max-h-[410px] rounded-xl object-contain shadow-2xl"
+                        />
+                      )}
+                      <div className="flex items-center gap-3 text-xs text-zinc-400">
+                        <span className="max-w-[240px] truncate font-mono">{out.gdrivePath}</span>
+                        {out.previewUrl && (
+                          <a
+                            href={out.previewUrl}
+                            download={out.filename}
+                            className="flex items-center gap-1 text-cyan-300 hover:underline"
+                          >
+                            <Download className="h-3.5 w-3.5" /> Download
+                          </a>
+                        )}
+                      </div>
+                      {out.previewUrl && (
+                        <div className="w-full">
+                          <ImageRenderReceiptBar
+                            receipt={{
+                              ...outReceipt,
+                              vlmQa: qaResultsByKey[outKey] ?? outReceipt.vlmQa ?? null,
+                            }}
+                            onLockSeed={(s) => updateStudio({ seed: s })}
+                            qaRunning={qaRunningKey === outKey}
+                            onRunVlmQa={() =>
+                              runVlmQaForOutput(outKey, out.previewUrl, out.jobId)
+                            }
+                            onRerollWithVlmFix={(fixPrompt, fixNeg) => {
+                              updateStudio({
+                                prompt: fixPrompt,
+                                ...(fixNeg ? { negativePrompt: fixNeg } : {}),
+                                seed: String(Math.floor(Math.random() * 1_000_000_000)),
+                              });
+                              toast.info("Applied VLM QA fix & new seed — click Generate to re-roll!");
+                            }}
+                          />
+                        </div>
                       )}
                     </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             ) : studio.submitting ? (
               <div className="flex flex-col items-center gap-3 text-xs text-zinc-300">

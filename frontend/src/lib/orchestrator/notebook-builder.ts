@@ -547,6 +547,27 @@ TOPOLOGY_SWITCHING = threading.Event()
 HOT_MODELS_BY_PORT = {}
 MODEL_SCAN_DIRTY = True
 MODEL_SCAN_CACHE = {"ts": 0.0, "data": None, "hash": "", "sentHash": ""}
+COMFY_LIVE_STATE = {
+    "activePromptId": None,
+    "currentNodeId": None,
+    "currentNodeClass": None,
+    "currentNodeTitle": None,
+    "stepCurrent": 0,
+    "stepTotal": 0,
+    "itPerSec": None,
+    "secPerIt": None,
+    "queueRunning": 0,
+    "queuePending": 0,
+    "activePort": None,
+    "topologyMode": TOPOLOGY_MODE,
+    "hotModelsByPort": {},
+    "updatedAtMs": int(time.time() * 1000),
+}
+COMFY_LIVE_LOCK = threading.Lock()
+COMFY_PROMPT_PROFILES = {}
+LAST_RENDER_TELEMETRY = None
+LAST_COMFY_ANCILLARY = None
+COMFY_WS_PORTS = set()
 
 try:
     with open("/tmp/scriptoria_worker.env", "w", encoding="utf-8") as _ef:
@@ -733,12 +754,19 @@ def post_heartbeat(step, status="STARTING", telemetry=None):
         "idleTimeoutSec": int(IDLE_TIMEOUT_SEC),
         "lastActiveEpoch": int(LAST_ACTIVE),
     }
+    if LAST_GPU_TELEMETRY:
+        telem["gpus"] = list(LAST_GPU_TELEMETRY)
+    if not PROFILE_ID.startswith("LLM_"):
+        with COMFY_LIVE_LOCK:
+            telem["comfyLive"] = dict(COMFY_LIVE_STATE)
+        if LAST_RENDER_TELEMETRY is not None:
+            telem["lastRenderTelemetry"] = dict(LAST_RENDER_TELEMETRY)
+        if LAST_COMFY_ANCILLARY is not None:
+            telem["comfyAncillary"] = dict(LAST_COMFY_ANCILLARY)
     if PROFILE_ID in ("LLM_QWEN_VLM", "LLM_QWEN_TEXT_TURBO", "LLM_QWEN_MOE_35B", "LLM_QWEN_FAST_8B", "LLM_LIGHTWEIGHT_SWARM"):
         telem["llmTopologyMode"] = LLM_TOPO_MODE
         telem["llmEndpoints"] = list(LLM_ACTIVE_ENDPOINTS)
         telem["binaryInfo"] = dict(BINARY_INFO)
-        if LAST_GPU_TELEMETRY:
-            telem["gpus"] = list(LAST_GPU_TELEMETRY)
         if LAST_SLOT_TELEMETRY is not None:
             telem["slotTelemetry"] = dict(LAST_SLOT_TELEMETRY)
         if LAST_MTP_TELEMETRY is not None:
@@ -3949,27 +3977,76 @@ if ENABLE_OFFLINE_SCAN and os.path.exists("/kaggle/input"):
                             except Exception:
                                 pass
 
-def _query_comfy_nvidia_smi():
+def _comfy_safe_float(val, default=None):
+    try:
+        s = str(val or "").strip()
+        if not s or s.lower() in ("n/a", "[n/a]", "not supported", "nan"):
+            return default
+        return float(s)
+    except Exception:
+        return default
+
+def _comfy_gpu_role(idx, topo):
+    if topo == "dual_split":
+        return "DiT CUDA:0" if idx == 0 else "Text Enc CUDA:1"
+    if topo == "dual_pipeline":
+        return "Stage 1 Base :8188" if idx == 0 else "Stage 2 Detail :8189"
+    if topo == "copilot_split":
+        return "ComfyUI :8188" if idx == 0 else "VLM QA :8190"
+    if topo == "dual_parallel":
+        return "Parallel :8188" if idx == 0 else "Parallel :8189"
+    return "ComfyUI :8188"
+
+def _query_comfy_nvidia_smi_detailed():
+    gpus = []
+    devs = []
     try:
         out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=name,memory.total,memory.used", "--format=csv,noheader,nounits"],
+            [
+                "nvidia-smi",
+                "--query-gpu=index,name,memory.total,memory.used,temperature.gpu,utilization.gpu,power.draw,power.limit",
+                "--format=csv,noheader,nounits",
+            ],
             text=True,
             timeout=3,
         )
-        devs = []
-        for ln in out.strip().splitlines():
+        for row_idx, ln in enumerate(out.strip().splitlines()):
             parts = [p.strip() for p in ln.split(",")]
-            if len(parts) >= 3:
-                tot_b = int(float(parts[1]) * 1024 * 1024)
-                used_b = int(float(parts[2]) * 1024 * 1024)
-                devs.append({
-                    "name": parts[0],
-                    "vram_total": tot_b,
-                    "vram_free": max(0, tot_b - used_b),
-                })
-        return devs
+            if len(parts) < 4:
+                continue
+            gpu_idx = int(_comfy_safe_float(parts[0], row_idx))
+            g_name = parts[1]
+            tot_mib = _comfy_safe_float(parts[2], 15360.0) or 15360.0
+            used_mib = _comfy_safe_float(parts[3], 0.0) or 0.0
+            tot_gb = round(tot_mib / 1024.0, 2)
+            used_gb = round(used_mib / 1024.0, 2)
+            free_gb = round(max(0.0, tot_gb - used_gb), 2)
+            temp_c = _comfy_safe_float(parts[4]) if len(parts) > 4 else None
+            util_pct = _comfy_safe_float(parts[5]) if len(parts) > 5 else None
+            power_w = _comfy_safe_float(parts[6]) if len(parts) > 6 else None
+            power_lim = _comfy_safe_float(parts[7], 70.0) if len(parts) > 7 else 70.0
+            gpus.append({
+                "index": gpu_idx,
+                "name": g_name,
+                "role": _comfy_gpu_role(gpu_idx, TOPOLOGY_MODE),
+                "vramTotalGb": tot_gb,
+                "vramUsedGb": used_gb,
+                "vramFreeGb": free_gb,
+                "tempC": round(temp_c, 0) if temp_c is not None else None,
+                "utilPct": round(util_pct, 0) if util_pct is not None else None,
+                "powerW": round(power_w, 1) if power_w is not None else None,
+                "powerLimitW": round(power_lim, 0) if power_lim is not None else 70,
+            })
+            tot_b = int(tot_mib * 1024 * 1024)
+            used_b = int(used_mib * 1024 * 1024)
+            devs.append({"name": g_name, "vram_total": tot_b, "vram_free": max(0, tot_b - used_b)})
     except Exception:
-        return []
+        pass
+    return gpus, devs
+
+def _query_comfy_nvidia_smi():
+    _, devs = _query_comfy_nvidia_smi_detailed()
+    return devs
 
 post_heartbeat(3, "STARTING")
 
@@ -3993,6 +4070,188 @@ if os.path.isdir(_comfy_models_dir):
         except Exception:
             pass
 
+def _classify_comfy_stage(class_type):
+    ct = str(class_type or "").lower()
+    if any(k in ct for k in ("loader", "checkpoint", "unet", "lora", "ipadaptermodel", "controlnetloader", "clipvision", "ultralytics", "samloader", "lbmmodel")):
+        return "modelLoadMs"
+    if any(k in ct for k in ("cliptext", "textencode", "conditioning", "ipadapter", "controlnetapply", "stylealigned", "couple")):
+        return "promptEncodeMs"
+    if any(k in ct for k in ("ksampler", "samplercustom", "detailer", "lbm")):
+        return "ksamplerMs"
+    if any(k in ct for k in ("vaedecode", "vaeencode", "upscale", "saveimage", "videocombine")):
+        return "vaeDecodeMs"
+    return "ksamplerMs"
+
+def _start_comfy_ws_monitor(port):
+    if port in COMFY_WS_PORTS:
+        return
+    COMFY_WS_PORTS.add(port)
+    import socket, struct, base64 as _b64
+
+    def _recv_exact(sock, n):
+        buf = bytearray()
+        while len(buf) < n:
+            chunk = sock.recv(n - len(buf))
+            if not chunk:
+                raise EOFError("ws closed")
+            buf.extend(chunk)
+        return bytes(buf)
+
+    def _finish_prev_node(prof, now_t):
+        if prof and prof.get("curClass") and prof.get("curStart"):
+            dt_ms = max(0, int((now_t - prof["curStart"]) * 1000))
+            bucket = _classify_comfy_stage(prof["curClass"])
+            prof["stages"][bucket] = prof["stages"].get(bucket, 0) + dt_ms
+            prof["curStart"] = None
+
+    def _run():
+        cid = f"scriptoria_mon_{port}"
+        while True:
+            if port not in active_ports or TOPOLOGY_SWITCHING.is_set():
+                time.sleep(2.0)
+                continue
+            sock = None
+            try:
+                sock = socket.create_connection(("127.0.0.1", port), timeout=5.0)
+                key = _b64.b64encode(os.urandom(16)).decode("ascii")
+                req = (
+                    f"GET /ws?clientId={cid} HTTP/1.1\\r\\n"
+                    f"Host: 127.0.0.1:{port}\\r\\n"
+                    f"Upgrade: websocket\\r\\n"
+                    f"Connection: Upgrade\\r\\n"
+                    f"Sec-WebSocket-Key: {key}\\r\\n"
+                    f"Sec-WebSocket-Version: 13\\r\\n\\r\\n"
+                ).encode("ascii")
+                sock.sendall(req)
+                hdr = b""
+                while b"\\r\\n\\r\\n" not in hdr and len(hdr) < 8192:
+                    ch = sock.recv(1024)
+                    if not ch:
+                        raise EOFError("handshake closed")
+                    hdr += ch
+                if b" 101 " not in hdr.split(b"\\r\\n", 1)[0]:
+                    raise RuntimeError("ws upgrade rejected")
+                sock.settimeout(30.0)
+                while port in active_ports and not TOPOLOGY_SWITCHING.is_set():
+                    try:
+                        b1, b2 = _recv_exact(sock, 2)
+                    except socket.timeout:
+                        continue
+                    opcode = b1 & 0x0F
+                    masked = (b2 & 0x80) != 0
+                    plen = b2 & 0x7F
+                    if plen == 126:
+                        plen = struct.unpack("!H", _recv_exact(sock, 2))[0]
+                    elif plen == 127:
+                        plen = struct.unpack("!Q", _recv_exact(sock, 8))[0]
+                    mask_key = _recv_exact(sock, 4) if masked else None
+                    payload = _recv_exact(sock, plen) if plen > 0 else b""
+                    if masked and mask_key:
+                        payload = bytes(b ^ mask_key[i % 4] for i, b in enumerate(payload))
+                    if opcode == 0x8:
+                        break
+                    if opcode == 0x9:
+                        sock.sendall(b"\\x8a\\x80\\x00\\x00\\x00\\x00")
+                        continue
+                    if opcode != 0x1:
+                        continue
+                    ev = json.loads(payload.decode("utf-8", "ignore") or "{}")
+                    etype = ev.get("type")
+                    edata = ev.get("data") or {}
+                    pid = edata.get("prompt_id")
+                    now_t = time.time()
+                    if etype == "execution_cached" and pid:
+                        prof = COMFY_PROMPT_PROFILES.get(pid)
+                        cached_nodes = edata.get("nodes") or []
+                        if prof is not None and cached_nodes:
+                            g = prof.get("graph") or {}
+                            for cn in cached_nodes:
+                                ct = str((g.get(str(cn)) or {}).get("class_type") or "").lower()
+                                if any(k in ct for k in ("checkpoint", "unetloader", "vaeloader", "cliploader")):
+                                    prof["hotCacheHit"] = True
+                    elif etype == "executing":
+                        node_id = edata.get("node")
+                        prof = COMFY_PROMPT_PROFILES.get(pid) if pid else None
+                        if prof:
+                            _finish_prev_node(prof, now_t)
+                        if node_id is None:
+                            with COMFY_LIVE_LOCK:
+                                COMFY_LIVE_STATE.update({
+                                    "activePromptId": None, "currentNodeId": None,
+                                    "currentNodeClass": None, "currentNodeTitle": None,
+                                    "stepCurrent": 0, "stepTotal": 0,
+                                    "updatedAtMs": int(now_t * 1000),
+                                })
+                        else:
+                            g_node = (prof.get("graph") or {}).get(str(node_id), {}) if prof else {}
+                            n_class = g_node.get("class_type") or f"Node #{node_id}"
+                            n_title = (g_node.get("_meta") or {}).get("title") or n_class
+                            if prof:
+                                prof["curClass"] = n_class
+                                prof["curStart"] = now_t
+                                if _classify_comfy_stage(n_class) == "ksamplerMs":
+                                    prof["stepStart"] = now_t
+                            with COMFY_LIVE_LOCK:
+                                COMFY_LIVE_STATE.update({
+                                    "activePromptId": pid, "currentNodeId": str(node_id),
+                                    "currentNodeClass": n_class, "currentNodeTitle": n_title,
+                                    "activePort": port, "updatedAtMs": int(now_t * 1000),
+                                })
+                    elif etype == "progress":
+                        val = int(edata.get("value") or 0)
+                        mx = int(edata.get("max") or 0)
+                        prof = COMFY_PROMPT_PROFILES.get(pid) if pid else None
+                        it_s, s_it = None, None
+                        if prof and val > 0:
+                            t0_s = prof.get("stepStart") or now_t
+                            el = max(0.05, now_t - t0_s)
+                            if val >= 2:
+                                it_s = round(val / el, 2)
+                                s_it = round(el / val, 2)
+                                prof["lastItPerSec"] = it_s
+                                prof["lastSecPerIt"] = s_it
+                        with COMFY_LIVE_LOCK:
+                            COMFY_LIVE_STATE.update({
+                                "stepCurrent": val, "stepTotal": mx,
+                                "itPerSec": it_s if it_s is not None else COMFY_LIVE_STATE.get("itPerSec"),
+                                "secPerIt": s_it if s_it is not None else COMFY_LIVE_STATE.get("secPerIt"),
+                                "activePort": port, "updatedAtMs": int(now_t * 1000),
+                            })
+            except Exception:
+                time.sleep(2.5)
+            finally:
+                if sock:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+def _compute_comfy_ancillary():
+    nodes_dir = os.path.join(COMFY_DIR, "custom_nodes")
+    installed = []
+    if os.path.isdir(nodes_dir):
+        try:
+            installed = [d for d in os.listdir(nodes_dir) if os.path.isdir(os.path.join(nodes_dir, d)) and not d.startswith("__")]
+        except Exception:
+            installed = []
+    expected = [n for n, _ in CUSTOM_NODES] if isinstance(CUSTOM_NODES, list) else []
+    missing = [n for n in expected if n not in installed]
+    scan_data, _ = _scan_local_models_cached()
+    models_map = (scan_data or {}).get("models") or {}
+    return {
+        "comfyReady": len(COMFY_PROCS) > 0,
+        "installedCustomNodes": installed[:40],
+        "missingCustomNodes": missing,
+        "activePackId": None,
+        "stagedFileCount": len((scan_data or {}).get("storageFiles") or []),
+        "hasVae": bool(models_map.get("vae")),
+        "hasTextEncoder": bool(models_map.get("text_encoders") or models_map.get("clip")),
+        "hasDetailer": bool(models_map.get("ultralytics") or models_map.get("sams")),
+        "hasControlNet": bool(models_map.get("controlnet") or models_map.get("ipadapter")),
+    }
+
 def _tail_comfy_logs(max_lines=8):
     for p in active_ports:
         lpath = f"/tmp/comfy_{p}.log"
@@ -4007,7 +4266,18 @@ def _tail_comfy_logs(max_lines=8):
             if chunk:
                 lines = [ln.strip() for ln in chunk.splitlines() if ln.strip()]
                 for ln in lines[-max_lines:]:
-                    if any(k in ln.lower() for k in ("error", "traceback", "exception", "starting server", "import times", "cuda")):
+                    m_tqdm = re.search(r"(\\d+)/(\\d+).*?([0-9.]+)(it/s|s/it)", ln)
+                    if m_tqdm:
+                        sc, st, spd, unit = int(m_tqdm.group(1)), int(m_tqdm.group(2)), float(m_tqdm.group(3)), m_tqdm.group(4)
+                        it_s = round(spd, 2) if unit == "it/s" else (round(1.0 / spd, 2) if spd > 0 else None)
+                        s_it = round(spd, 2) if unit == "s/it" else (round(1.0 / spd, 2) if spd > 0 else None)
+                        with COMFY_LIVE_LOCK:
+                            COMFY_LIVE_STATE.update({
+                                "stepCurrent": sc, "stepTotal": st,
+                                "itPerSec": it_s, "secPerIt": s_it,
+                                "activePort": p, "updatedAtMs": int(time.time() * 1000),
+                            })
+                    if any(k in ln.lower() for k in ("error", "traceback", "exception", "starting server", "import times", "cuda", "got prompt", "prompt executed")):
                         log_event(f"[:{p}] {ln[:180]}", category="COMFYUI", level="WARN" if "error" in ln.lower() else "INFO")
         except Exception:
             pass
@@ -4153,6 +4423,7 @@ def _start_topology_procs(mode):
             "--preview-method", "auto"
         ], cwd=COMFY_DIR, env=env, stdout=c_log, stderr=c_log)
         COMFY_PROCS[port] = proc
+        _start_comfy_ws_monitor(port)
         log_event(f"Launched ComfyUI ({mode}) on CUDA:{cuda_vis} -> 127.0.0.1:{port}", category="COMFYUI")
     if mode == "copilot_split" and gpu_count >= 2:
         threading.Thread(target=_launch_copilot_llm_on_gpu1, daemon=True).start()
@@ -4253,8 +4524,17 @@ def _upload_fastboot_snapshot():
 # 6. Wait for Tunnel + ComfyUI Readiness & Run Heartbeat Loop
 # -------------------------------------------------------------
 def probe_comfy_stats():
-    global LAST_ACTIVE
+    global LAST_ACTIVE, LAST_GPU_TELEMETRY, LAST_COMFY_ANCILLARY
     stats = {}
+    gpu_rows, smi_devs = _query_comfy_nvidia_smi_detailed()
+    if gpu_rows:
+        LAST_GPU_TELEMETRY = gpu_rows
+    try:
+        LAST_COMFY_ANCILLARY = _compute_comfy_ancillary()
+    except Exception:
+        pass
+    total_q_run = 0
+    total_q_pend = 0
     if TOPOLOGY_MODE == "dual_split" and active_ports:
         port = active_ports[0]
         comfy_ok = False
@@ -4271,13 +4551,14 @@ def probe_comfy_stats():
                     qdata = json.loads(qresp.read().decode("utf-8"))
                     q_running = len(qdata.get("queue_running") or [])
                     q_pending = len(qdata.get("queue_pending") or [])
+                    total_q_run += q_running
+                    total_q_pend += q_pending
                     if q_running > 0 or q_pending > 0:
                         LAST_ACTIVE = time.time()
             except Exception:
                 pass
         except Exception:
             comfy_ok = False
-        smi_devs = _query_comfy_nvidia_smi()
         for idx_t, t_name in enumerate(TARGETS):
             if not comfy_ok:
                 stats[t_name] = {"ready": False}
@@ -4295,15 +4576,32 @@ def probe_comfy_stats():
                 "queuePending": q_pending,
                 "topologyMode": TOPOLOGY_MODE,
             }
+        with COMFY_LIVE_LOCK:
+            COMFY_LIVE_STATE.update({
+                "queueRunning": total_q_run, "queuePending": total_q_pend,
+                "topologyMode": TOPOLOGY_MODE,
+                "hotModelsByPort": {str(k): list(v) for k, v in HOT_MODELS_BY_PORT.items()},
+                "updatedAtMs": int(time.time() * 1000),
+            })
         return stats
     if TOPOLOGY_MODE == "copilot_split" and active_ports:
-        smi_devs = _query_comfy_nvidia_smi()
         comfy_ok = False
         q_running = 0
         q_pending = 0
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{active_ports[0]}/system_stats", timeout=2) as resp:
                 comfy_ok = bool(json.loads(resp.read().decode("utf-8")).get("devices"))
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{active_ports[0]}/queue", timeout=1.5) as qresp:
+                    qdata = json.loads(qresp.read().decode("utf-8"))
+                    q_running = len(qdata.get("queue_running") or [])
+                    q_pending = len(qdata.get("queue_pending") or [])
+                    total_q_run += q_running
+                    total_q_pend += q_pending
+                    if q_running > 0 or q_pending > 0:
+                        LAST_ACTIVE = time.time()
+            except Exception:
+                pass
         except Exception:
             pass
         llm_ok = False
@@ -4325,6 +4623,13 @@ def probe_comfy_stats():
                 "queuePending": q_pending if idx_t == 0 else 0,
                 "topologyMode": TOPOLOGY_MODE,
             }
+        with COMFY_LIVE_LOCK:
+            COMFY_LIVE_STATE.update({
+                "queueRunning": total_q_run, "queuePending": total_q_pend,
+                "topologyMode": TOPOLOGY_MODE,
+                "hotModelsByPort": {str(k): list(v) for k, v in HOT_MODELS_BY_PORT.items()},
+                "updatedAtMs": int(time.time() * 1000),
+            })
         return stats
     for idx_t, (t_name, port) in enumerate(zip(TARGETS, active_ports)):
         try:
@@ -4341,6 +4646,8 @@ def probe_comfy_stats():
                             qdata = json.loads(qresp.read().decode("utf-8"))
                             q_running = len(qdata.get("queue_running") or [])
                             q_pending = len(qdata.get("queue_pending") or [])
+                            total_q_run += q_running
+                            total_q_pend += q_pending
                             if q_running > 0 or q_pending > 0:
                                 LAST_ACTIVE = time.time()
                     except Exception:
@@ -4358,6 +4665,13 @@ def probe_comfy_stats():
                     }
         except Exception:
             stats[t_name] = {"ready": False}
+    with COMFY_LIVE_LOCK:
+        COMFY_LIVE_STATE.update({
+            "queueRunning": total_q_run, "queuePending": total_q_pend,
+            "topologyMode": TOPOLOGY_MODE,
+            "hotModelsByPort": {str(k): list(v) for k, v in HOT_MODELS_BY_PORT.items()},
+            "updatedAtMs": int(time.time() * 1000),
+        })
     return stats
 
 def poll_model_downloads():
@@ -4532,6 +4846,8 @@ def _headless_worker_loop(slot_idx, worker_target):
             catalog = {(m["category"], m["filename"]): m for m in (task.get("requiredModels") or [])
                        if isinstance(m, dict) and m.get("filename")}
             staged = set()
+            t_stage0 = time.time()
+            any_dl = False
             for cat, name in _extract_graph_models(graph, task.get("requiredModels")):
                 filename = os.path.basename(name)
                 item = catalog.get((cat, filename))
@@ -4551,6 +4867,8 @@ def _headless_worker_loop(slot_idx, worker_target):
                     with FETCH_LOCK:
                         job = dict(FETCH_JOBS[job_id])
                     if job["status"] == "completed":
+                        if job.get("source") != "cache":
+                            any_dl = True
                         break
                     if job["status"] == "failed":
                         raise RuntimeError(job.get("error") or f"Model download failed: {name}")
@@ -4558,6 +4876,7 @@ def _headless_worker_loop(slot_idx, worker_target):
                         _last_dl_log = time.time()
                         log_event(f"[{worker_target}] Downloading {filename}: {job.get('percentage', 0)}% ({job.get('speedMbps', 0)} MB/s)", category="RCLONE")
                     time.sleep(1)
+            model_stage_ms = int((time.time() - t_stage0) * 1000) if any_dl else 0
 
             # Stage parent task dependency outputs (e.g. Dual-T4 Pipeline Stage 1 -> Stage 2) and inline base64 LoadImage inputs into COMFY_DIR/input
             in_dir = os.path.join(COMFY_DIR, "input")
@@ -4634,9 +4953,17 @@ def _headless_worker_loop(slot_idx, worker_target):
                     pass
                 raise RuntimeError(f"ComfyUI /prompt HTTP {prompt_http_err.code}: {err_body[:600] or prompt_http_err}")
             prompt_id = q_res["prompt_id"]
+            base_ckpt_lower = str(task.get("baseCheckpoint") or "").lower()
+            hot_ckpt_match = any(base_ckpt_lower and base_ckpt_lower == os.path.basename(m).lower() for m in HOT_MODELS_BY_PORT.get(port, []))
+            COMFY_PROMPT_PROFILES[prompt_id] = {
+                "graph": graph, "stages": {}, "curClass": None, "curStart": None,
+                "stepStart": None, "hotCacheHit": bool(hot_ckpt_match),
+            }
             HOT_MODELS_BY_PORT[port] = [os.path.basename(k[2]) for k in staged if k[0] in ("checkpoints", "diffusion_models", "unet")][:3]
 
             outputs_uploaded = []
+            first_local_img = None
+            drive_upload_ms = 0
             t_wait = time.time()
             while (time.time() - t_wait) < 900:
                 globals()["LAST_ACTIVE"] = time.time()
@@ -4647,6 +4974,7 @@ def _headless_worker_loop(slot_idx, worker_target):
                 if item and (item.get("outputs") or item.get("status", {}).get("status_str") == "error"):
                     if item.get("status", {}).get("status_str") == "error":
                         raise RuntimeError(f"ComfyUI execution error: {item.get('status')}")
+                    t_up0 = time.time()
                     date_dir = time.strftime("%Y-%m-%d")
                     remote_out = f"{GDRIVE_BASE}/outputs/{date_dir}"
                     if GDRIVE_HEALTHY:
@@ -4661,6 +4989,9 @@ def _headless_worker_loop(slot_idx, worker_target):
                             if not fn:
                                 continue
                             src_dir = f"/tmp/outputs/{sub}" if sub else "/tmp/outputs"
+                            src_file = os.path.join(src_dir, fn)
+                            if first_local_img is None and os.path.exists(src_file):
+                                first_local_img = src_file
                             file_id = ""
                             local_bk = None
                             b64_preview = ""
@@ -4675,7 +5006,6 @@ def _headless_worker_loop(slot_idx, worker_target):
                                 except Exception as up_err:
                                     log_event(f"[{worker_target}] Drive upload failed ({str(up_err)[:120]}); backing up to Local Vault.", category="RCLONE", level="WARN")
                             if not file_id:
-                                src_file = os.path.join(src_dir, fn)
                                 if os.path.exists(src_file):
                                     local_bk = _upload_local_output_backup(task_id, worker_target, fn, src_file)
                                     if not local_bk:
@@ -4699,16 +5029,91 @@ def _headless_worker_loop(slot_idx, worker_target):
                                 "storageUri": (f"gdrive://{remote_out}/{fn}" if file_id else (local_bk.get("storageUri", "") if local_bk else "")),
                                 "previewUrl": (f"/api/outputs/{file_id}" if file_id else (local_bk.get("previewUrl", "") if local_bk else b64_preview)),
                             })
+                    drive_upload_ms = int((time.time() - t_up0) * 1000)
                     log_event(f"[{worker_target}] Workflow executed ({TOPOLOGY_MODE}) with staged models: {', '.join(k[2] for k in sorted(staged))}", category="COMFYUI", level="SUCCESS")
                     break
             else:
                 raise RuntimeError("Timed out waiting for ComfyUI workflow completion.")
 
+            prof = COMFY_PROMPT_PROFILES.pop(prompt_id, {}) or {}
+            prof_stages = prof.get("stages") or {}
+            on_pod_qa = None
+            vlm_qa_ms = 0
+            in_params = task.get("inputParams") if isinstance(task.get("inputParams"), dict) else {}
+            if TOPOLOGY_MODE == "copilot_split" and in_params.get("autoVlmQa") and first_local_img:
+                try:
+                    from PIL import Image as _PILImage
+                    import io as _io
+                    t_qa0 = time.time()
+                    _qim = _PILImage.open(first_local_img).convert("RGB")
+                    _qim.thumbnail((896, 896))
+                    _qbuf = _io.BytesIO()
+                    _qim.save(_qbuf, format="JPEG", quality=82)
+                    _qb64 = "data:image/jpeg;base64," + base64.b64encode(_qbuf.getvalue()).decode("ascii")
+                    _qa_payload = {
+                        "model": "Qwen3-VL-8B-Instruct",
+                        "temperature": 0.1,
+                        "max_tokens": 500,
+                        "messages": [
+                            {"role": "system", "content": "Evaluate the image vs prompt. Output ONLY JSON: {overallScore:int, promptAdherence:int, anatomyScore:int, charConsistency:int, defects:string[], retryRecommended:bool, suggestedPromptFix:string}."},
+                            {"role": "user", "content": [{"type": "text", "text": f"Target prompt: {str(in_params.get('prompt') or '')[:600]}"}, {"type": "image_url", "image_url": {"url": _qb64}}]},
+                        ],
+                    }
+                    _qreq = urllib.request.Request("http://127.0.0.1:8190/v1/chat/completions", data=json.dumps(_qa_payload).encode("utf-8"), headers={"Content-Type": "application/json"}, method="POST")
+                    with urllib.request.urlopen(_qreq, timeout=45) as _qresp:
+                        _qres = json.loads(_qresp.read().decode("utf-8"))
+                    _qraw = (((_qres.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                    _qraw = _qraw.removeprefix("\`\`\`json").removeprefix("\`\`\`").removesuffix("\`\`\`").strip()
+                    _qobj = json.loads(_qraw)
+                    vlm_qa_ms = int((time.time() - t_qa0) * 1000)
+                    on_pod_qa = {
+                        "overallScore": int(_qobj.get("overallScore", 75)),
+                        "promptAdherence": int(_qobj.get("promptAdherence", 75)),
+                        "anatomyScore": int(_qobj.get("anatomyScore", 75)),
+                        "charConsistency": int(_qobj.get("charConsistency", 75)),
+                        "defects": _qobj.get("defects") or [],
+                        "retryRecommended": bool(_qobj.get("retryRecommended", False)),
+                        "suggestedPromptFix": str(_qobj.get("suggestedPromptFix") or ""),
+                        "evaluatedBy": "Qwen3-VL-8B (On-Pod :8190)",
+                        "executionRoute": "on_pod_copilot",
+                        "latencyMs": vlm_qa_ms,
+                        "evaluatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                    }
+                except Exception as qa_err:
+                    log_event(f"[{worker_target}] On-pod QA skipped: {qa_err}", category="COMFYUI", level="WARN")
+
+            total_wall_ms = int((time.time() - t_task_start) * 1000)
+            stage_metrics = {
+                "durationMs": total_wall_ms,
+                "totalWallMs": total_wall_ms,
+                "modelStageDownloadMs": model_stage_ms,
+                "modelLoadMs": int(prof_stages.get("modelLoadMs", 0)),
+                "promptEncodeMs": int(prof_stages.get("promptEncodeMs", 0)),
+                "ksamplerMs": int(prof_stages.get("ksamplerMs", 0)),
+                "vaeDecodeMs": int(prof_stages.get("vaeDecodeMs", 0)),
+                "driveUploadMs": drive_upload_ms,
+                "vlmQaMs": vlm_qa_ms,
+                "samplerItPerSec": prof.get("lastItPerSec"),
+                "samplerSecPerIt": prof.get("lastSecPerIt"),
+                "executionRoute": "colab_t4" if PROVIDER == "colab" else ("dual_t4_headless_relay" if HEADLESS_MODE else "dual_t4_direct_tunnel"),
+                "hotCacheHit": bool(prof.get("hotCacheHit", False)),
+                "gpuTarget": worker_target,
+            }
+            globals()["LAST_RENDER_TELEMETRY"] = {
+                "jobId": task_id,
+                "promptId": prompt_id,
+                "checkpoint": task.get("baseCheckpoint"),
+                "metrics": stage_metrics,
+                "vlmQa": on_pod_qa,
+                "timestampMs": int(time.time() * 1000),
+            }
+
             _worker_api_post("/api/v1/workers/complete", {
                 "taskId": task_id,
                 "workerId": worker_target,
                 "outputFiles": outputs_uploaded,
-                "metrics": {"durationMs": int((time.time() - t_task_start) * 1000)},
+                "metrics": stage_metrics,
+                **({"vlmQa": on_pod_qa} if on_pod_qa else {}),
             }, timeout=20)
             log_event(f"[{worker_target}] Completed headless task {task_id} ({len(outputs_uploaded)} file(s))", category="COMFYUI", level="SUCCESS")
         except Exception as w_err:
@@ -4745,8 +5150,9 @@ while True:
     next_step = 5 if all_ready else (4 if (not is_switching and (HEADLESS_MODE or (TUNNEL_URL and caddy_ok))) else 3)
     next_status = "ONLINE" if all_ready else "STARTING"
 
+    if not is_switching:
+        _tail_comfy_logs(8)
     if not all_ready and not is_switching:
-        _tail_comfy_logs(6)
         dead_ports = [p for p, pr in list(COMFY_PROCS.items()) if pr.poll() is not None]
         if len(dead_ports) == len(COMFY_PROCS) and len(COMFY_PROCS) > 0:
             _tail_comfy_logs(15)
@@ -4766,12 +5172,14 @@ while True:
 
     steady_poll = all_ready or (any_ready and (time.time() - t_loop_start) > 90)
     _active_tx = _get_active_transfer()
-    hb_interval = 3 if _active_tx else (10 if steady_poll else 6)
+    is_busy = any(isinstance(v, dict) and v.get("queueRunning", 0) > 0 for v in telem.values())
+    hb_interval = 2.0 if (_active_tx is not None or is_busy or is_switching) else (5.0 if steady_poll else 3.0)
     if (
         next_step != last_step_sent
         or ready_count != last_ready_count
         or has_pending_logs()
         or _active_tx is not None
+        or is_busy
         or (time.time() - LAST_HB_SENT) >= hb_interval
     ):
         post_heartbeat(next_step, next_status, telem)
@@ -4796,7 +5204,7 @@ while True:
             except Exception:
                 pass
         break
-    time.sleep(2 if (_active_tx is not None or not steady_poll) else 8)
+    time.sleep(2 if (_active_tx is not None or is_busy or not steady_poll) else 5)
 `;
 }
 

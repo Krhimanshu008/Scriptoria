@@ -25,7 +25,12 @@ export async function POST(req: NextRequest) {
     }
 
     // Normalize outputs so storage URIs / Drive IDs are preserved cleanly without bloating SQLite/Turso with multi-MB base64 blobs
-    const normalizedOutputs = rawOutputFiles.map((item: unknown) => {
+    const metricObj =
+      metrics && typeof metrics === "object" ? (metrics as Record<string, unknown>) : null;
+    const vlmQaObj =
+      body.vlmQa && typeof body.vlmQa === "object" ? (body.vlmQa as Record<string, unknown>) : null;
+
+    const normalizedOutputs = rawOutputFiles.map((item: unknown, idx: number) => {
       if (!item || typeof item !== "object") return item;
       const obj = { ...(item as Record<string, unknown>) };
       const gdriveFileId = typeof obj.gdriveFileId === "string" ? obj.gdriveFileId : "";
@@ -38,6 +43,12 @@ export async function POST(req: NextRequest) {
       } else if (typeof obj.base64 === "string" && obj.base64.length > 262_144) {
         obj.base64Omitted = true;
         delete obj.base64;
+      }
+      if (idx === 0 && metricObj && !obj.metrics) {
+        obj.metrics = metricObj;
+      }
+      if (idx === 0 && vlmQaObj && !obj.vlmQa) {
+        obj.vlmQa = vlmQaObj;
       }
       return obj;
     });
@@ -59,8 +70,6 @@ export async function POST(req: NextRequest) {
     }
 
     // 1. Update task to COMPLETED
-    const metricObj =
-      metrics && typeof metrics === "object" ? (metrics as Record<string, unknown>) : null;
     const durationMs =
       metricObj && typeof metricObj.durationMs === "number" && Number.isFinite(metricObj.durationMs)
         ? Math.max(0, Math.round(metricObj.durationMs))
@@ -86,6 +95,8 @@ export async function POST(req: NextRequest) {
           data: {
             status: "COMPLETED",
             outputFiles: JSON.stringify(normalizedOutputs),
+            executionTimeMs: durationMs ?? undefined,
+            completedAt: new Date(),
             errorMessage: null,
           },
         })

@@ -32,6 +32,15 @@ import { useClusterStore } from "@/store/cluster-store";
 import type { WorkflowBuildSpec } from "@/lib/workflow/compiler";
 import type { BatchExecutionMode } from "@/lib/batch/ingestion-spec";
 import type { IpConnectorMode } from "@/lib/workflow/modules/types";
+import type { ImageStageMetrics, VlmQaResult } from "@/lib/orchestrator/vm-helpers";
+import {
+  downscaleImageToDataUrl,
+  useImageTelemetry,
+} from "@/components/image-studio/ImageTelemetryContext";
+import { BatchMissionBar } from "@/components/image-studio/BatchMissionBar";
+import { ImageStepWaterfallBar } from "@/components/image-studio/ImageStepWaterfallBar";
+import { ImageRenderReceiptBar } from "@/components/image-studio/ImageRenderReceiptBar";
+import { getQaTier } from "@/lib/image/vlm-qa";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -81,6 +90,8 @@ interface BatchTaskRecord {
   assignedTarget: string | null;
   status: string;
   durationMs?: number | null;
+  metrics?: ImageStageMetrics | null;
+  vlmQa?: VlmQaResult | null;
   outputs?: BatchOutputFile[];
   errorMessage?: string | null;
 }
@@ -213,11 +224,21 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
   } | null>(null);
   const [submittingBatch, setSubmittingBatch] = useState(false);
   const [controllingBatchId, setControllingBatchId] = useState<string | null>(null);
+  const [compilingStory, setCompilingStory] = useState(false);
+  const [qaRunningTaskId, setQaRunningTaskId] = useState<string | null>(null);
+  const [batchQaRunningId, setBatchQaRunningId] = useState<string | null>(null);
+  const [expandedTaskId, setExpandedTaskId] = useState<string | null>(null);
+  const { beginActivity, endActivity, recordVlmQa } = useImageTelemetry();
   const [lightboxItem, setLightboxItem] = useState<{
     url: string;
     filename: string;
     sceneKey: string;
     target?: string | null;
+    taskId?: string;
+    baseCheckpoint?: string;
+    durationMs?: number | null;
+    metrics?: ImageStageMetrics | null;
+    vlmQa?: VlmQaResult | null;
   } | null>(null);
 
   // Scene Studio State (5-Track Story Pipeline)
@@ -920,6 +941,55 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
                     {preset.label}
                   </button>
                 ))}
+                <button
+                  type="button"
+                  disabled={compilingStory || !promptLines.trim()}
+                  onClick={async () => {
+                    setCompilingStory(true);
+                    const actId = beginActivity({
+                      label: "Director Compile Story -> Scenes",
+                      kind: "director",
+                    });
+                    try {
+                      const res = await fetch("/api/image-studio/director-expand", {
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                          mode: "batch_scenes",
+                          rawIdea: promptLines,
+                          maxScenes: 8,
+                        }),
+                      });
+                      const data = await res.json();
+                      if (!res.ok) {
+                        toast.error(data.error || "Story compilation failed");
+                        return;
+                      }
+                      if (data.title) setBatchTitle(data.title);
+                      if (Array.isArray(data.scenes) && data.scenes.length > 0) {
+                        setPromptLines(
+                          data.scenes.map((sc: Record<string, unknown>) => JSON.stringify(sc)).join("\n")
+                        );
+                        toast.success(
+                          `Compiled ${data.scenes.length} shots via ${
+                            data.llmMeta?.model || "Director"
+                          }`
+                        );
+                      }
+                    } finally {
+                      endActivity(actId);
+                      setCompilingStory(false);
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 rounded-md border border-fuchsia-500/40 bg-fuchsia-950/30 px-2 py-1 text-[10.5px] font-medium text-fuchsia-200 hover:bg-fuchsia-900/40 disabled:opacity-45"
+                >
+                  {compilingStory ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
+                  ) : (
+                    <Sparkles className="h-3 w-3" />
+                  )}
+                  Director Compile Story → Scenes
+                </button>
                 <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-[11px] text-zinc-200 hover:bg-zinc-800">
                   <Upload className="h-3 w-3 text-cyan-300" />
                   Import .TXT / .CSV / .JSONL
@@ -1224,9 +1294,54 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
                     filename: o.filename || `${t.sceneKey}.png`,
                     sceneKey: t.sceneKey,
                     target: t.assignedTarget,
+                    taskId: t.id,
+                    baseCheckpoint: t.baseCheckpoint,
                     durationMs: t.durationMs,
+                    metrics: t.metrics ?? null,
+                    vlmQa: t.vlmQa ?? null,
                   }))
               );
+
+              async function runSequentialBatchQa() {
+                const pendingQa = completedImages.filter((im) => !im.vlmQa && im.taskId);
+                if (pendingQa.length === 0) {
+                  toast.info("All completed images already have VLM QA scores.");
+                  return;
+                }
+                setBatchQaRunningId(b.id);
+                const actId = beginActivity({ label: `Batch QA (${pendingQa.length})`, kind: "vlm_qa" });
+                try {
+                  let done = 0;
+                  for (const im of pendingQa) {
+                    setQaRunningTaskId(im.taskId || null);
+                    const imageDataUrl = await downscaleImageToDataUrl(im.url, 896).catch(
+                      () => undefined
+                    );
+                    const res = await fetch("/api/image-studio/vlm-qa", {
+                      method: "POST",
+                      headers: { "Content-Type": "application/json" },
+                      body: JSON.stringify({
+                        imageDataUrl,
+                        previewUrl: im.url,
+                        prompt: `${b.title} — ${im.sceneKey}`,
+                        taskId: im.taskId,
+                        imagePodTarget: im.target || undefined,
+                      }),
+                    });
+                    if (res.ok) {
+                      const d = await res.json();
+                      if (d.qa) recordVlmQa(d.qa);
+                      done++;
+                    }
+                  }
+                  toast.success(`Evaluated ${done}/${pendingQa.length} batch images with VLM QA`);
+                  await refetchBatches();
+                } finally {
+                  setQaRunningTaskId(null);
+                  setBatchQaRunningId(null);
+                  endActivity(actId);
+                }
+              }
 
               return (
                 <div
@@ -1295,6 +1410,22 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
                         </button>
                       )}
 
+                      {completedImages.some((im) => !im.vlmQa) && (
+                        <button
+                          type="button"
+                          disabled={batchQaRunningId === b.id}
+                          onClick={runSequentialBatchQa}
+                          className="inline-flex items-center gap-1 rounded border border-fuchsia-500/35 bg-fuchsia-950/30 px-2 py-1 text-[10px] text-fuchsia-200 hover:bg-fuchsia-900/40 disabled:opacity-45"
+                        >
+                          {batchQaRunningId === b.id ? (
+                            <Loader2 className="h-3 w-3 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3 w-3" />
+                          )}
+                          Run QA on Completed
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => handleTickBatch(b.id)}
@@ -1323,60 +1454,94 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
                     />
                   </div>
 
+                  <BatchMissionBar
+                    totalTasks={b.totalTasks}
+                    completedTasks={b.completedTasks}
+                    failedTasks={b.failedTasks}
+                    tasks={b.tasks}
+                    onRetryFailed={() => handleBatchControl(b.id, "retry_failed")}
+                    retrying={controllingBatchId === b.id}
+                  />
+
                   {/* Contact Sheet Image Grid */}
                   {completedImages.length > 0 && (
                     <div className="grid grid-cols-2 gap-2 pt-1 sm:grid-cols-4 md:grid-cols-6">
-                      {completedImages.map((img, i) => (
-                        <button
-                          key={`${img.sceneKey}-${i}`}
-                          type="button"
-                          onClick={() => setLightboxItem(img)}
-                          className="group relative aspect-square overflow-hidden rounded-lg border border-zinc-800 bg-black/50 text-left"
-                        >
-                          {/* eslint-disable-next-line @next/next/no-img-element */}
-                          <img src={img.url} alt={img.filename} className="h-full w-full object-cover transition group-hover:scale-105" />
-                          <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
-                            <span className="truncate">{img.sceneKey}</span>
-                            {img.target && <span className="text-emerald-300">{img.target.toUpperCase()}</span>}
-                          </div>
-                        </button>
-                      ))}
+                      {completedImages.map((img, i) => {
+                        const tier = img.vlmQa ? getQaTier(img.vlmQa.overallScore) : null;
+                        return (
+                          <button
+                            key={`${img.sceneKey}-${i}`}
+                            type="button"
+                            onClick={() => setLightboxItem(img)}
+                            className="group relative aspect-square overflow-hidden rounded-lg border border-zinc-800 bg-black/50 text-left"
+                          >
+                            {/* eslint-disable-next-line @next/next/no-img-element */}
+                            <img src={img.url} alt={img.filename} className="h-full w-full object-cover transition group-hover:scale-105" />
+                            {img.vlmQa && (
+                              <span
+                                className={`absolute right-1 top-1 rounded border px-1 py-0.5 font-mono text-[9px] font-bold ${
+                                  tier === "pass"
+                                    ? "border-emerald-500/45 bg-emerald-950/85 text-emerald-300"
+                                    : tier === "warn"
+                                    ? "border-amber-500/45 bg-amber-950/85 text-amber-200"
+                                    : "border-rose-500/45 bg-rose-950/85 text-rose-200"
+                                }`}
+                              >
+                                {img.vlmQa.overallScore}
+                              </span>
+                            )}
+                            <div className="absolute inset-x-0 bottom-0 flex items-center justify-between bg-black/75 px-1.5 py-0.5 font-mono text-[9px] text-zinc-200">
+                              <span className="truncate">{img.sceneKey}</span>
+                              {img.target && <span className="text-emerald-300">{img.target.toUpperCase()}</span>}
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
                   {/* Task Execution Lanes */}
                   <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2 lg:grid-cols-3">
-                    {b.tasks.map((t) => (
-                      <div
-                        key={t.id}
-                        title={t.errorMessage || t.baseCheckpoint}
-                        className="flex items-center justify-between rounded-lg border border-zinc-800/80 bg-white/[0.02] px-2.5 py-1.5 font-mono text-[10px]"
-                      >
-                        <span className="truncate text-zinc-200">
-                          {t.stageIndex && t.stageIndex > 1 ? `S${t.stageIndex}·` : ""}
-                          {t.sceneKey}
-                        </span>
-                        <span className="flex shrink-0 items-center gap-1.5">
-                          {t.durationMs != null && (
-                            <span className="text-zinc-500">{(t.durationMs / 1000).toFixed(1)}s</span>
-                          )}
-                          {t.assignedTarget && (
-                            <span className="rounded bg-indigo-500/20 px-1 text-indigo-200">
-                              {t.assignedTarget.toUpperCase()}
+                    {b.tasks.map((t) => {
+                      const isExpanded = expandedTaskId === t.id;
+                      return (
+                        <div
+                          key={t.id}
+                          title={t.errorMessage || t.baseCheckpoint}
+                          className="space-y-1.5 rounded-lg border border-zinc-800/80 bg-white/[0.02] px-2.5 py-1.5 font-mono text-[10px]"
+                        >
+                          <div
+                            onClick={() => t.metrics && setExpandedTaskId(isExpanded ? null : t.id)}
+                            className={`flex items-center justify-between ${t.metrics ? "cursor-pointer" : ""}`}
+                          >
+                            <span className="truncate text-zinc-200">
+                              {t.stageIndex && t.stageIndex > 1 ? `S${t.stageIndex}·` : ""}
+                              {t.sceneKey}
                             </span>
-                          )}
-                          {t.status === "COMPLETED" ? (
-                            <CheckCircle2 className="h-3 w-3 text-emerald-400" />
-                          ) : t.status === "FAILED" || t.status === "BLOCKED" ? (
-                            <AlertCircle className="h-3 w-3 text-rose-400" />
-                          ) : t.status === "PROCESSING" ? (
-                            <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />
-                          ) : (
-                            <Clock className="h-3 w-3 text-amber-300" />
-                          )}
-                        </span>
-                      </div>
-                    ))}
+                            <span className="flex shrink-0 items-center gap-1.5">
+                              {t.durationMs != null && (
+                                <span className="text-zinc-500">{(t.durationMs / 1000).toFixed(1)}s</span>
+                              )}
+                              {t.assignedTarget && (
+                                <span className="rounded bg-indigo-500/20 px-1 text-indigo-200">
+                                  {t.assignedTarget.toUpperCase()}
+                                </span>
+                              )}
+                              {t.status === "COMPLETED" ? (
+                                <CheckCircle2 className="h-3 w-3 text-emerald-400" />
+                              ) : t.status === "FAILED" || t.status === "BLOCKED" ? (
+                                <AlertCircle className="h-3 w-3 text-rose-400" />
+                              ) : t.status === "PROCESSING" ? (
+                                <Loader2 className="h-3 w-3 animate-spin text-indigo-400" />
+                              ) : (
+                                <Clock className="h-3 w-3 text-amber-300" />
+                              )}
+                            </span>
+                          </div>
+                          {isExpanded && t.metrics && <ImageStepWaterfallBar metrics={t.metrics} />}
+                        </div>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -1413,7 +1578,48 @@ export function SceneBatchStudio({ subView }: { subView: "scenes" | "batch" }) {
               </div>
             </div>
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={lightboxItem.url} alt={lightboxItem.filename} className="max-h-[75vh] w-full rounded-lg object-contain" />
+            <img src={lightboxItem.url} alt={lightboxItem.filename} className="max-h-[70vh] w-full rounded-lg object-contain" />
+            <ImageRenderReceiptBar
+              receipt={{
+                checkpoint: lightboxItem.baseCheckpoint,
+                target: lightboxItem.target || undefined,
+                metrics: lightboxItem.metrics ?? null,
+                vlmQa: lightboxItem.vlmQa ?? null,
+              }}
+              qaRunning={Boolean(lightboxItem.taskId && qaRunningTaskId === lightboxItem.taskId)}
+              onRunVlmQa={async () => {
+                if (!lightboxItem.taskId) return;
+                setQaRunningTaskId(lightboxItem.taskId);
+                const actId = beginActivity({ label: `QA ${lightboxItem.sceneKey}`, kind: "vlm_qa" });
+                try {
+                  const imageDataUrl = await downscaleImageToDataUrl(lightboxItem.url, 896).catch(
+                    () => undefined
+                  );
+                  const res = await fetch("/api/image-studio/vlm-qa", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      imageDataUrl,
+                      previewUrl: lightboxItem.url,
+                      prompt: lightboxItem.sceneKey,
+                      taskId: lightboxItem.taskId,
+                      imagePodTarget: lightboxItem.target || undefined,
+                    }),
+                  });
+                  const d = await res.json();
+                  if (res.ok && d.qa) {
+                    recordVlmQa(d.qa);
+                    setLightboxItem((prev) => (prev ? { ...prev, vlmQa: d.qa } : prev));
+                    void refetchBatches();
+                  } else {
+                    toast.error(d.error || "VLM QA failed");
+                  }
+                } finally {
+                  setQaRunningTaskId(null);
+                  endActivity(actId);
+                }
+              }}
+            />
           </div>
         </div>
       )}

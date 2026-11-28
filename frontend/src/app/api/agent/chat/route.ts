@@ -13,6 +13,18 @@ import {
   MUTATING_AGENT_TOOLS,
   executeAgentTool,
 } from "@/lib/agent/tools";
+import { dispatchLlmChat } from "@/lib/llm/dispatch-llm";
+
+const LOCAL_AGENT_ENVELOPE_SCHEMA = JSON.stringify({
+  type: "object",
+  required: ["action"],
+  properties: {
+    action: { type: "string", enum: ["call_tool", "respond"] },
+    toolName: { type: "string" },
+    toolArgs: { type: "object" },
+    responseText: { type: "string" },
+  },
+});
 
 export async function GET(req: NextRequest) {
   try {
@@ -71,6 +83,8 @@ export async function POST(req: NextRequest) {
       message?: string;
       mode?: "COPILOT" | "AUTONOMOUS";
       newSession?: boolean;
+      brain?: "cloud" | "local_llm";
+      targetLlmVm?: string;
     };
 
     const userText = String(body.message || "").trim();
@@ -78,8 +92,9 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Message is required." }, { status: 400 });
     }
 
+    const requestedBrain = body.brain === "local_llm" ? "local_llm" : "cloud";
     const candidates = await resolveCandidateLlmConfigs(user.userId);
-    if (candidates.length === 0) {
+    if (requestedBrain === "cloud" && candidates.length === 0) {
       return NextResponse.json(
         {
           error:
@@ -88,8 +103,11 @@ export async function POST(req: NextRequest) {
         { status: 400 }
       );
     }
-    let activeProvider = candidates[0].provider as string;
-    let activeModel = candidates[0].model;
+    let activeProvider = candidates[0]?.provider ? String(candidates[0].provider) : "local_llm";
+    let activeModel = candidates[0]?.model || "Qwen3.8-27B VLM + MTP";
+    let activeBrain: "local_llm" | "cloud" | "vault_fallback" =
+      requestedBrain === "local_llm" ? "local_llm" : "cloud";
+    let lastTokPerSec: number | null = null;
 
     const settings = await getOrCreateWorkspaceSettings(user.userId);
     const mode = body.mode || settings.agentMode || "COPILOT";
@@ -155,8 +173,112 @@ Use tools (` +
     } | null = null;
     let finalAssistantText = "";
 
-    // Bounded tool-calling loop (max 4 steps)
+    const loopStartedAt = Date.now();
+    const CLOUDFLARE_AGENT_BUDGET_MS = 78_000;
+
+    if (requestedBrain === "local_llm") {
+      const toolBrief = AGENT_TOOL_DEFINITIONS.map((t) => {
+        const props = (t.parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+        return `${t.name}: ${t.description} (params: ${Object.keys(props ?? {}).join(", ")})`;
+      }).join("\n");
+      const localHistory = llmMessages.map((m) => ({
+        role: m.role as "user" | "assistant",
+        content: m.content,
+      }));
+      let useCloudFallback = false;
+
+      for (let step = 0; step < 4; step++) {
+        if (Date.now() - loopStartedAt > CLOUDFLARE_AGENT_BUDGET_MS) {
+          finalAssistantText =
+            finalAssistantText ||
+            "Completed bounded tool checks within edge timeout budget. Review traces above.";
+          break;
+        }
+        try {
+          const localRes = await dispatchLlmChat({
+            userId: user.userId,
+            targetVm: body.targetLlmVm || "auto",
+            mode: "json",
+            enableThinking: false,
+            temperature: 0.2,
+            maxTokens: 768,
+            fallbackToVault: false,
+            jsonSchema: LOCAL_AGENT_ENVELOPE_SCHEMA,
+            systemPrompt: `${systemPrompt}\n\nAvailable tools:\n${toolBrief}\n\nRespond ONLY as JSON: {"action":"call_tool","toolName":"...","toolArgs":{...}} OR {"action":"respond","responseText":"..."}.`,
+            messages: localHistory,
+          });
+          activeProvider = localRes.executionRoute;
+          activeModel = localRes.model;
+          lastTokPerSec = localRes.rawDecodeTokPerSec ?? localRes.tokPerSec;
+          if (localRes.executionRoute === "vault_cloud_fallback") {
+            activeBrain = "vault_fallback";
+          }
+
+          const cleaned = localRes.answer.replace(/^```json\s*/i, "").replace(/```\s*$/i, "").trim();
+          const env = JSON.parse(cleaned) as {
+            action?: string;
+            toolName?: string;
+            toolArgs?: Record<string, unknown>;
+            responseText?: string;
+          };
+
+          if (env.action !== "call_tool" || !env.toolName) {
+            finalAssistantText = env.responseText || localRes.answer;
+            break;
+          }
+
+          const tName = env.toolName;
+          const tArgs = env.toolArgs && typeof env.toolArgs === "object" ? env.toolArgs : {};
+          if (mode === "COPILOT" && MUTATING_AGENT_TOOLS.has(tName)) {
+            proposedAction = {
+              toolName: tName,
+              args: tArgs,
+              status: "PENDING_APPROVAL",
+            };
+            finalAssistantText =
+              env.responseText ||
+              "I prepared an execution plan using your live cluster state and catalog. Review and click **Approve & Execute** below when ready.";
+            break;
+          }
+
+          const result = await executeAgentTool(user.userId, tName, tArgs).catch((err) => ({
+            error: err instanceof Error ? err.message : "Tool failed",
+          }));
+          executedTraces.push({ name: tName, args: tArgs, result });
+          localHistory.push({
+            role: "assistant",
+            content: JSON.stringify({ action: "call_tool", toolName: tName, toolArgs: tArgs }),
+          });
+          localHistory.push({
+            role: "user",
+            content: `Tool ${tName} result:\n${JSON.stringify(result).slice(0, 6000)}\nNow decide next tool or return action="respond".`,
+          });
+          if (step === 3) {
+            finalAssistantText = env.responseText || "Completed local Co-Director tool analysis.";
+          }
+        } catch {
+          useCloudFallback = true;
+          break;
+        }
+      }
+
+      if (useCloudFallback && !finalAssistantText && !proposedAction) {
+        if (candidates.length === 0) {
+          throw new Error(
+            "Local LLM Studio pod is offline or empty, and no Cloud Vault key is configured."
+          );
+        }
+        activeBrain = "vault_fallback";
+      }
+    }
+
+    // Cloud / Vault Fallback bounded tool-calling loop (max 4 steps)
+    if (!finalAssistantText && !proposedAction) {
     for (let step = 0; step < 4; step++) {
+      if (Date.now() - loopStartedAt > CLOUDFLARE_AGENT_BUDGET_MS) {
+        finalAssistantText = finalAssistantText || "Completed bounded tool analysis.";
+        break;
+      }
       const turn = await callLlmWithFailover({
         userId: user.userId,
         systemPrompt,
@@ -219,6 +341,7 @@ Use tools (` +
         finalAssistantText = turn.text || "Completed tool analysis.";
       }
     }
+    }
 
     const savedAssistant = await prisma.agentMessage.create({
       data: {
@@ -236,6 +359,8 @@ Use tools (` +
       sessionId: session.id,
       provider: activeProvider,
       model: activeModel,
+      activeBrain,
+      tokPerSec: lastTokPerSec,
       message: {
         id: savedAssistant.id,
         role: savedAssistant.role,

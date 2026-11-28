@@ -1,5 +1,7 @@
 import { prisma } from "@/lib/db/prisma";
 import { ComfyClient } from "@/lib/orchestrator/comfy-client";
+import { parseBootMetadata } from "@/lib/orchestrator/vm-helpers";
+import { enqueueHeadlessBatchJobForStudio } from "@/lib/batch/studio-headless";
 import { ensureUserCatalogSeeded } from "@/lib/catalog/seed-catalog";
 import { compileResourceAwareWorkflow, type WorkflowBuildSpec } from "@/lib/workflow/compiler";
 import { saveCompiledWorkflowTemplate } from "@/lib/workflow/registry";
@@ -294,6 +296,9 @@ export async function executeAgentTool(
           } catch {
             cachedCheckpoints = [];
           }
+        } else if (vm.status === "ONLINE") {
+          cachedCheckpoints =
+            parseBootMetadata(vm.bootMetadataJson)?.cachedModels?.checkpoints || [];
         }
         return {
           target: vm.target,
@@ -465,7 +470,7 @@ export async function executeAgentTool(
     const vm = await prisma.vmInstance.findUnique({
       where: { userId_target: { userId, target } },
     });
-    if (!vm || vm.status !== "ONLINE" || !vm.publicUrl) {
+    if (!vm || vm.status !== "ONLINE") {
       return { error: `VM ${target} is not online. Boot it from VM Cluster first.` };
     }
     const results = [];
@@ -498,7 +503,7 @@ export async function executeAgentTool(
     const vm = await prisma.vmInstance.findUnique({
       where: { userId_target: { userId, target } },
     });
-    if (!vm || vm.status !== "ONLINE" || !vm.publicUrl) {
+    if (!vm || vm.status !== "ONLINE") {
       return { error: `GPU ${target} is offline. Boot it in VM Cluster first.` };
     }
     const compiled = await compileResourceAwareWorkflow(userId, spec, target);
@@ -517,6 +522,40 @@ export async function executeAgentTool(
           message: `Streaming required model ${reqModel.filename} onto ${target}; re-run once complete.`,
         };
       }
+    }
+
+    if (!vm.publicUrl) {
+      const queued = await enqueueHeadlessBatchJobForStudio({
+        userId,
+        vm,
+        title: `[Agent] ${compiled.pipeline}`,
+        prompt: spec.prompt || spec.dialogueText || `[Agent] ${compiled.pipeline}`,
+        negativePrompt: spec.negativePrompt || null,
+        checkpoint: spec.baseModel || compiled.pipeline,
+        width: spec.width || 1024,
+        height: spec.height || 1024,
+        steps: spec.steps || 20,
+        cfg: spec.cfg || 6.0,
+        seed: String(spec.seed || Math.floor(Math.random() * 1_000_000_000)),
+        workerProfile: compiled.recommendedProfile,
+        requiredModels: compiled.requiredModels,
+        graph: compiled.graph,
+      });
+      await appendSystemLog({
+        userId,
+        vmInstanceId: vm.id,
+        category: "COMFYUI",
+        level: "SUCCESS",
+        message: `Agentic Co-Director queued headless job ${queued.jobId} (${compiled.pipeline}) on ${target}.`,
+      });
+      return {
+        ok: true,
+        jobId: queued.jobId,
+        batchId: queued.batchId,
+        target,
+        pipeline: compiled.pipeline,
+        headless: true,
+      };
     }
 
     const job = await prisma.job.create({
@@ -624,6 +663,33 @@ export async function executeAgentTool(
 
       try {
         const compiled = await compileResourceAwareWorkflow(userId, spec, tgt);
+        if (!vm.publicUrl) {
+          const queued = await enqueueHeadlessBatchJobForStudio({
+            userId,
+            vm,
+            title: `[Agent Parallel] ${compiled.pipeline}`,
+            prompt: spec.prompt || "[Multi-GPU Prompt]",
+            negativePrompt: spec.negativePrompt || null,
+            checkpoint: spec.baseModel || compiled.pipeline,
+            width: spec.width || 1024,
+            height: spec.height || 1024,
+            steps: spec.steps || 25,
+            cfg: spec.cfg || 6.0,
+            seed,
+            workerProfile: compiled.recommendedProfile,
+            requiredModels: compiled.requiredModels,
+            graph: compiled.graph,
+          });
+          results.push({
+            target: tgt,
+            jobId: queued.jobId,
+            batchId: queued.batchId,
+            seed,
+            status: "QUEUED",
+            headless: true,
+          });
+          continue;
+        }
         const job = await prisma.job.create({
           data: {
             userId,

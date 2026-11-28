@@ -108,6 +108,81 @@ export interface LlmWatchdogTelemetry {
   lastActiveEpoch: number;
 }
 
+export interface ComfyLiveTelemetry {
+  activePromptId: string | null;
+  currentNodeId: string | null;
+  currentNodeClass: string | null;
+  currentNodeTitle: string | null;
+  stepCurrent: number;
+  stepTotal: number;
+  itPerSec: number | null;
+  secPerIt: number | null;
+  queueRunning: number;
+  queuePending: number;
+  activePort: number | null;
+  topologyMode: DualT4TopologyMode | string;
+  hotModelsByPort: Record<string, string[]>;
+  updatedAtMs: number;
+}
+
+export interface ImageStageMetrics {
+  modelStageDownloadMs: number;
+  modelLoadMs: number;
+  promptEncodeMs: number;
+  ksamplerMs: number;
+  vaeDecodeMs: number;
+  driveUploadMs: number;
+  vlmQaMs?: number;
+  totalWallMs: number;
+  samplerItPerSec: number | null;
+  samplerSecPerIt: number | null;
+  executionRoute: "dual_t4_headless_relay" | "dual_t4_direct_tunnel" | "colab_t4";
+  hotCacheHit: boolean;
+  gpuTarget?: string;
+}
+
+export interface VlmQaResult {
+  overallScore: number;
+  promptAdherence: number;
+  anatomyScore: number;
+  charConsistency: number;
+  defects: string[];
+  retryRecommended: boolean;
+  suggestedPromptFix: string;
+  suggestedNegativeFix?: string;
+  evaluatedBy: string;
+  executionRoute: "on_pod_copilot" | "llm_studio_2xt4" | "vault_cloud_fallback";
+  latencyMs: number;
+  evaluatedAt: string;
+}
+
+export interface ImageLastRenderTelemetry {
+  jobId?: string | null;
+  promptId?: string | null;
+  checkpoint?: string | null;
+  resolution?: string | null;
+  steps?: number | null;
+  cfg?: number | null;
+  samplerName?: string | null;
+  scheduler?: string | null;
+  seed?: string | null;
+  metrics: ImageStageMetrics;
+  vlmQa?: VlmQaResult | null;
+  timestampMs: number;
+}
+
+export interface ComfyAncillaryTelemetry {
+  comfyReady: boolean;
+  installedCustomNodes: string[];
+  missingCustomNodes: string[];
+  activePackId: string | null;
+  stagedFileCount: number;
+  hasVae: boolean;
+  hasTextEncoder: boolean;
+  hasDetailer: boolean;
+  hasControlNet: boolean;
+}
+
 export interface BootMetadata {
   modelFetch?: boolean;
   draftMode?: boolean;
@@ -150,6 +225,9 @@ export interface BootMetadata {
   lastTurnTelemetry?: LlmLastTurnTelemetry | null;
   watchdog?: LlmWatchdogTelemetry | null;
   ancillary?: LlmAncillaryTelemetry | null;
+  comfyLive?: ComfyLiveTelemetry | null;
+  lastRenderTelemetry?: ImageLastRenderTelemetry | null;
+  comfyAncillary?: ComfyAncillaryTelemetry | null;
 }
 
 export function parseBootMetadata(jsonStr: string | null | undefined): BootMetadata | null {
@@ -199,6 +277,9 @@ export function mergeBootMetadata(
         rawTelem.lastTurnTelemetry !== undefined ||
         rawTelem.watchdog !== undefined ||
         rawTelem.ancillary !== undefined ||
+        rawTelem.comfyLive !== undefined ||
+        rawTelem.lastRenderTelemetry !== undefined ||
+        rawTelem.comfyAncillary !== undefined ||
         rawTelem.activeTransfer !== undefined ||
         rawTelem.recentLog !== undefined ||
         rawTelem.recentLogs !== undefined ||
@@ -307,6 +388,22 @@ export function mergeBootMetadata(
       rawTelem.ancillary && typeof rawTelem.ancillary === "object"
         ? (rawTelem.ancillary as LlmAncillaryTelemetry)
         : prev.ancillary,
+    comfyLive:
+      rawTelem.comfyLive === null
+        ? null
+        : rawTelem.comfyLive && typeof rawTelem.comfyLive === "object"
+        ? (rawTelem.comfyLive as ComfyLiveTelemetry)
+        : prev.comfyLive,
+    lastRenderTelemetry:
+      rawTelem.lastRenderTelemetry && typeof rawTelem.lastRenderTelemetry === "object"
+        ? (rawTelem.lastRenderTelemetry as ImageLastRenderTelemetry)
+        : prev.lastRenderTelemetry,
+    comfyAncillary:
+      rawTelem.comfyAncillary === null
+        ? null
+        : rawTelem.comfyAncillary && typeof rawTelem.comfyAncillary === "object"
+        ? (rawTelem.comfyAncillary as ComfyAncillaryTelemetry)
+        : prev.comfyAncillary,
   };
 }
 
@@ -326,6 +423,8 @@ export function markBootMetadataOffline(
     slotTelemetry: null,
     mtpTelemetry: null,
     watchdog: null,
+    comfyLive: null,
+    comfyAncillary: null,
     activeTransfer: null,
     recentLog: null,
     recentLogs: [],

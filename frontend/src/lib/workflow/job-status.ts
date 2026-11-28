@@ -1,7 +1,8 @@
 import { prisma } from "@/lib/db/prisma";
 import { ComfyClient } from "@/lib/orchestrator/comfy-client";
 import { appendSystemLog } from "@/lib/logs/logger";
-import type { MediaArtifactV1, MediaJobResultV1 } from "@/types/media-contract";
+import type { MediaArtifactV1, MediaJobResultV1, ImageRenderReceiptV1 } from "@/types/media-contract";
+import type { ImageStageMetrics, VlmQaResult } from "@/lib/orchestrator/vm-helpers";
 
 export interface JobOutputFile {
   filename: string;
@@ -9,6 +10,8 @@ export interface JobOutputFile {
   gdrivePath: string;
   storageUri?: string;
   previewUrl: string;
+  metrics?: ImageStageMetrics;
+  vlmQa?: VlmQaResult;
 }
 
 export interface PolledJobStatusResult {
@@ -19,6 +22,8 @@ export interface PolledJobStatusResult {
   promptId?: string | null;
   outputs: JobOutputFile[];
   artifacts: MediaArtifactV1[];
+  receipt?: ImageRenderReceiptV1 | null;
+  vlmQa?: VlmQaResult | null;
   errorMessage?: string | null;
   executionTimeMs?: number | null;
   elapsedMs?: number;
@@ -58,6 +63,20 @@ export async function pollAndSyncWorkflowJob(
 
   if (job.status === "COMPLETED" || job.status === "FAILED") {
     const outputs = job.outputFiles ? (JSON.parse(job.outputFiles) as JobOutputFile[]) : [];
+    const firstOut = outputs[0];
+    const receipt: ImageRenderReceiptV1 | null =
+      job.status === "COMPLETED"
+        ? {
+            resolution: `${job.width}×${job.height}`,
+            steps: job.steps,
+            cfg: job.cfg,
+            seed: job.seed ?? undefined,
+            checkpoint: job.checkpoint,
+            target: job.target,
+            metrics: firstOut?.metrics ?? null,
+            vlmQa: firstOut?.vlmQa ?? null,
+          }
+        : null;
     return {
       httpStatus: 200,
       jobId: job.id,
@@ -66,6 +85,8 @@ export async function pollAndSyncWorkflowJob(
       promptId: job.promptId,
       outputs,
       artifacts: outputsToArtifacts(outputs),
+      receipt,
+      vlmQa: firstOut?.vlmQa ?? null,
       errorMessage: job.errorMessage,
       executionTimeMs: job.executionTimeMs,
     };
@@ -190,6 +211,8 @@ export function toMediaJobResultV1(res: PolledJobStatusResult): MediaJobResultV1
     queueRunning: res.queueRunning,
     queuePending: res.queuePending,
     artifacts: res.artifacts,
+    receipt: res.receipt ?? undefined,
+    vlmQa: res.vlmQa ?? undefined,
     error: res.errorMessage || undefined,
     statusUrl: `/api/v1/render/${encodeURIComponent(res.jobId)}`,
   };

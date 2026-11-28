@@ -1,4 +1,5 @@
 import type { WorkflowPipelineKind, WorkflowBuildSpec } from "@/lib/workflow/compiler";
+import type { ImageStageMetrics, VlmQaResult } from "@/lib/orchestrator/vm-helpers";
 
 export const WORKFLOW_MANIFEST_VERSION = "1.0" as const;
 export const MEDIA_JOB_CONTRACT_VERSION = "1.0" as const;
@@ -66,6 +67,19 @@ export interface MediaArtifactV1 {
   sha256?: string;
 }
 
+export interface ImageRenderReceiptV1 {
+  resolution?: string;
+  steps?: number;
+  cfg?: number;
+  samplerName?: string;
+  scheduler?: string;
+  seed?: string;
+  checkpoint?: string;
+  target?: string;
+  metrics?: ImageStageMetrics | null;
+  vlmQa?: VlmQaResult | null;
+}
+
 export interface MediaJobResultV1 {
   version: typeof MEDIA_JOB_CONTRACT_VERSION;
   jobId: string;
@@ -81,6 +95,8 @@ export interface MediaJobResultV1 {
   queueRunning?: number;
   queuePending?: number;
   artifacts: MediaArtifactV1[];
+  receipt?: ImageRenderReceiptV1 | null;
+  vlmQa?: VlmQaResult | null;
   error?: string;
   statusUrl: string;
   warnings?: string[];
