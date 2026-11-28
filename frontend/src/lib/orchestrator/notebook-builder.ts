@@ -687,7 +687,8 @@ def _scan_local_models_cached(force=False):
                     if ui_key:
                         models_by_key[ui_key].append(fname)
                     if len(storage_files) < 160:
-                        storage_files.append({"category": raw_cat, "name": rel_name, "sizeBytes": sz})
+                        _src_tag = "dataset" if (os.path.islink(fpath) and os.path.realpath(fpath).startswith("/kaggle/input/")) else "tmp"
+                        storage_files.append({"category": raw_cat, "name": rel_name, "sizeBytes": sz, "source": _src_tag})
                     hash_entries.append(f"{raw_cat}/{rel_name}:{sz}")
     disk_info = None
     try:
@@ -902,6 +903,74 @@ def _execute_vm_command(cmd):
                 pass
             log_event(f"Cleared ComfyUI VRAM cache (ports={freed or PORTS}).", category="ACTION", level="SUCCESS")
             _record_cmd_ack(cmd_id, "COMPLETED", f"Freed ComfyUI VRAM ({','.join(freed or ['done'])})")
+            post_heartbeat(CURRENT_STEP, "ONLINE" if CURRENT_STEP >= 5 else "STARTING")
+            return
+        if action == "LOAD_IMAGE_MODEL" and not PROFILE_ID.startswith("LLM_"):
+            payload = cmd.get("payload") or {}
+            port = int(payload.get("port") or (active_ports[0] if active_ports else 8188))
+            ckpt = str(payload.get("checkpoint") or "").strip()
+            unet = str(payload.get("diffusionModel") or "").strip()
+            te = str(payload.get("textEncoder") or "").strip()
+            vae = str(payload.get("vae") or "").strip()
+            graph = {}
+            if ckpt:
+                graph = {
+                    "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": os.path.basename(ckpt)}},
+                    "2": {"class_type": "CLIPTextEncode", "inputs": {"text": "warmup", "clip": ["1", 1]}},
+                    "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["1", 1]}},
+                    "4": {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}},
+                    "5": {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["2", 0], "negative": ["3", 0], "latent_image": ["4", 0], "seed": 1, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}},
+                    "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+                    "7": {"class_type": "PreviewImage", "inputs": {"images": ["6", 0]}},
+                }
+                loaded_label = os.path.basename(ckpt)
+            elif unet:
+                u_base = os.path.basename(unet)
+                if u_base.lower().endswith(".gguf"):
+                    graph["1"] = {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": u_base}}
+                else:
+                    graph["1"] = {"class_type": "UNETLoader", "inputs": {"unet_name": u_base, "weight_dtype": "default"}}
+                if te:
+                    te_base = os.path.basename(te)
+                    c_type = "qwen_image" if "qwen" in te_base.lower() else ("flux" if "flux" in te_base.lower() else "sdxl")
+                    graph["2"] = {"class_type": "CLIPLoader", "inputs": {"clip_name": te_base, "type": c_type}}
+                if vae:
+                    graph["3"] = {"class_type": "VAELoader", "inputs": {"vae_name": os.path.basename(vae)}}
+                if "2" in graph and "3" in graph:
+                    graph["4"] = {"class_type": "CLIPTextEncode", "inputs": {"text": "warmup", "clip": ["2", 0]}}
+                    graph["5"] = {"class_type": "CLIPTextEncode", "inputs": {"text": "", "clip": ["2", 0]}}
+                    graph["6"] = {"class_type": "EmptyLatentImage", "inputs": {"width": 64, "height": 64, "batch_size": 1}}
+                    graph["7"] = {"class_type": "KSampler", "inputs": {"model": ["1", 0], "positive": ["4", 0], "negative": ["5", 0], "latent_image": ["6", 0], "seed": 1, "steps": 1, "cfg": 1.0, "sampler_name": "euler", "scheduler": "normal", "denoise": 1.0}}
+                    graph["8"] = {"class_type": "VAEDecode", "inputs": {"samples": ["7", 0], "vae": ["3", 0]}}
+                    graph["9"] = {"class_type": "PreviewImage", "inputs": {"images": ["8", 0]}}
+                loaded_label = u_base
+            else:
+                raise RuntimeError("No checkpoint or diffusionModel provided for LOAD_IMAGE_MODEL.")
+
+            qreq = urllib.request.Request(
+                f"http://127.0.0.1:{port}/prompt",
+                data=json.dumps({"prompt": graph, "client_id": f"scriptoria_load_{port}"}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(qreq, timeout=20) as qr:
+                qres = json.loads(qr.read().decode("utf-8"))
+            pid = qres["prompt_id"]
+            t_lw = time.time()
+            while (time.time() - t_lw) < 180:
+                time.sleep(1.0)
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/history/{pid}", timeout=10) as hr:
+                    hdata = json.loads(hr.read().decode("utf-8") or "{}")
+                item = hdata.get(pid)
+                if item:
+                    if item.get("status", {}).get("status_str") == "error":
+                        raise RuntimeError(f"ComfyUI warmup load error: {item.get('status')}")
+                    break
+            HOT_MODELS_BY_PORT[port] = [loaded_label]
+            globals()["LAST_ACTIVE"] = time.time()
+            log_event(f"Pre-loaded {loaded_label} into GPU VRAM on :{port}!", category="ACTION", level="SUCCESS")
+            _record_cmd_ack(cmd_id, "COMPLETED", f"Loaded {loaded_label} into VRAM")
+            post_heartbeat(CURRENT_STEP, "ONLINE")
             return
         llm_fn = _VM_CMD_HANDLERS.get("llm_command")
         if callable(llm_fn):
@@ -1216,6 +1285,14 @@ def _run_fetch_job(job_id, mirrors, category, subdir, filename, target_path, exp
         try:
             globals()["LAST_ACTIVE"] = time.time()
             os.makedirs(os.path.dirname(target_path), exist_ok=True)
+            if os.path.islink(target_path):
+                real_link = os.path.realpath(target_path)
+                if real_link.startswith("/kaggle/input/") and os.path.isfile(real_link) and os.path.getsize(real_link) > 100_000:
+                    sz = os.path.getsize(real_link)
+                    known_sha = DATASET_SHA_INDEX.get(real_link, "")
+                    if not sha256_hex or (known_sha and known_sha == sha256_hex.lower()):
+                        _upd(status="completed", percentage=100, bytesDone=sz, totalBytes=sz, source="dataset")
+                        return
             if os.path.isfile(target_path):
                 try:
                     size = _verify_download(target_path, sha256_hex, expected_size if not sha256_hex else 0)
@@ -3964,18 +4041,137 @@ if not os.path.exists(os.path.join(COMFY_DIR, "main.py")):
 
         log_event(f"ComfyUI ({PROFILE_ID}) + dependencies ready in {round(time.time() - t_cold, 1)}s", category="COMFYUI", level="SUCCESS")
 
-if ENABLE_OFFLINE_SCAN and os.path.exists("/kaggle/input"):
+DATASET_MOUNTED_MODELS = []
+DATASET_SHA_INDEX = {}
+
+CATEGORY_ALIASES = {
+    "unet": ("diffusion_models",),
+    "diffusion_models": ("unet",),
+    "text_encoders": ("clip",),
+    "clip": ("text_encoders",),
+}
+
+def _link_model_with_aliases(src_path, category, filename, subdir="", dataset_name="", sha256_hex=""):
+    clean_cat = str(category or "").strip("/").lower()
+    if clean_cat not in CATEGORIES:
+        return False
+    sub_parts = [p for p in str(subdir or "").replace("\\\\", "/").split("/") if p and p not in (".", "..")]
+    if clean_cat == "ultralytics" and not sub_parts and "yolov8" in filename.lower():
+        sub_parts = ["segm" if "-seg" in filename.lower() else "bbox"]
+    targets_to_link = [(clean_cat, sub_parts)]
+    for alias_cat in CATEGORY_ALIASES.get(clean_cat, ()):
+        targets_to_link.append((alias_cat, sub_parts))
+    linked_primary = False
+    for tgt_cat, s_parts in targets_to_link:
+        dst_dir = os.path.join("/tmp/models", tgt_cat, *s_parts)
+        os.makedirs(dst_dir, exist_ok=True)
+        dst = os.path.join(dst_dir, filename)
+        if not os.path.exists(dst) and not os.path.islink(dst):
+            try:
+                os.symlink(src_path, dst)
+                if tgt_cat == clean_cat:
+                    linked_primary = True
+            except Exception:
+                pass
+        elif tgt_cat == clean_cat:
+            linked_primary = True
+    if linked_primary:
+        real_p = os.path.realpath(src_path)
+        if sha256_hex:
+            DATASET_SHA_INDEX[real_p] = sha256_hex.lower()
+        try:
+            sz = os.path.getsize(src_path)
+        except Exception:
+            sz = 0
+        DATASET_MOUNTED_MODELS.append({
+            "category": clean_cat,
+            "filename": filename,
+            "dataset": dataset_name,
+            "sizeBytes": sz,
+        })
+    return linked_primary
+
+def _infer_category_from_path(root, fname):
+    parts = [p.lower() for p in root.replace("\\\\", "/").split("/") if p]
+    for p in reversed(parts):
+        if p in CATEGORIES:
+            return p
+    fl = fname.lower()
+    if "mmproj" in fl:
+        return None
+    if "vae" in fl or fl == "ae.safetensors":
+        return "vae"
+    if any(k in fl for k in ("qwen3.5_9b", "qwen_2.5_vl", "qwen3vl", "qwen_3_06b", "t5xxl", "t5-v1", "clip_l")):
+        return "text_encoders"
+    if "clip_vision" in fl or "clip-vit" in fl:
+        return "clip_vision"
+    if any(k in fl for k in ("lora", "lightning", "dmd2", "360-diffusion", "light-migration", "fusion", "multiple-angles", "relight", "character_sheet", "faetastic", "add-detail", "anibgdet")):
+        return "loras"
+    if "controlnet_union" in fl and "qwen" in fl:
+        return "model_patches"
+    if "controlnet" in fl or "lllite" in fl or "openpose" in fl:
+        return "controlnet"
+    if "ipadapter" in fl or "ip-adapter" in fl or "ip_adapter" in fl or "ref_adapter" in fl:
+        return "ipadapter"
+    if "lbm_relight" in fl:
+        return "lbm"
+    if "yolov8" in fl:
+        return "ultralytics"
+    if fl.startswith("sam_vit"):
+        return "sams"
+    if fl.startswith("4x"):
+        return "upscale_models"
+    if fl.endswith(".gguf"):
+        return "unet"
+    if any(k in fl for k in ("int8_convrot", "flux3", "moss_image", "qwen_image_2.1", "anima-aesthetic")):
+        return "diffusion_models"
+    return "checkpoints"
+
+def _mount_kaggle_input_models():
+    if not os.path.exists("/kaggle/input"):
+        return
+    from pathlib import Path as _P
+    mounted_srcs = set()
+    for mf in sorted(_P("/kaggle/input").rglob("scriptoria_image_manifest.json")):
+        try:
+            data = json.loads(mf.read_text(encoding="utf-8"))
+            ds_name = mf.parts[2] if len(mf.parts) > 2 else "dataset"
+            base_dir = mf.parent
+            for entry in (data.get("files") or []):
+                rel = str(entry.get("relativePath") or "").lstrip("/")
+                fn = os.path.basename(str(entry.get("filename") or rel))
+                cat = str(entry.get("category") or "")
+                sub = str(entry.get("subdir") or "")
+                cand = base_dir / rel if rel else base_dir / fn
+                if not cand.exists():
+                    cand = next(base_dir.rglob(fn), None)
+                if cand and cand.is_file():
+                    if _link_model_with_aliases(str(cand), cat, fn, sub, ds_name, str(entry.get("sha256") or "")):
+                        mounted_srcs.add(os.path.realpath(str(cand)))
+        except Exception as merr:
+            log_event(f"Image dataset manifest notice ({mf}): {merr}", category="COMFYUI", level="WARN")
+
+    model_exts = (".safetensors", ".gguf", ".pth", ".pt", ".bin", ".onnx", ".ckpt")
     for root, _, files in os.walk("/kaggle/input"):
-        for fname in files:
-            if fname.endswith((".safetensors", ".pth", ".gguf")):
-                for cat in CATEGORIES:
-                    if cat in root:
-                        dst = f"/tmp/models/{cat}/{fname}"
-                        if not os.path.exists(dst):
-                            try:
-                                os.symlink(os.path.join(root, fname), dst)
-                            except Exception:
-                                pass
+        ds_parts = root.replace("\\\\", "/").split("/")
+        ds_name = ds_parts[3] if len(ds_parts) > 3 else "dataset"
+        for fname in sorted(files):
+            if not fname.lower().endswith(model_exts) or fname.lower().endswith(".pak"):
+                continue
+            fpath = os.path.join(root, fname)
+            real_p = os.path.realpath(fpath)
+            if real_p in mounted_srcs:
+                continue
+            cat = _infer_category_from_path(root, fname)
+            if cat and _link_model_with_aliases(fpath, cat, fname, "", ds_name):
+                mounted_srcs.add(real_p)
+
+    if DATASET_MOUNTED_MODELS:
+        globals()["MODEL_SCAN_DIRTY"] = True
+        tot_gb = round(sum(m["sizeBytes"] for m in DATASET_MOUNTED_MODELS) / (1024 ** 3), 2)
+        log_event(f"Zero-copy mounted {len(DATASET_MOUNTED_MODELS)} model(s) ({tot_gb} GB) from /kaggle/input in <1s!", category="COMFYUI", level="SUCCESS")
+
+_mount_kaggle_input_models()
 
 def _comfy_safe_float(val, default=None):
     try:
@@ -4236,20 +4432,27 @@ def _compute_comfy_ancillary():
             installed = [d for d in os.listdir(nodes_dir) if os.path.isdir(os.path.join(nodes_dir, d)) and not d.startswith("__")]
         except Exception:
             installed = []
-    expected = [n for n, _ in CUSTOM_NODES] if isinstance(CUSTOM_NODES, list) else []
+    expected = [cn.get("name", "") for cn in (CUSTOM_NODES or []) if isinstance(cn, dict) and cn.get("name")]
     missing = [n for n in expected if n not in installed]
     scan_data, _ = _scan_local_models_cached()
     models_map = (scan_data or {}).get("models") or {}
+    sfiles = (scan_data or {}).get("storageFiles") or []
+    ds_cnt = sum(1 for f in sfiles if f.get("source") == "dataset")
+    tmp_cnt = sum(1 for f in sfiles if f.get("source") != "dataset")
+    pack_src = "mixed" if (ds_cnt and tmp_cnt) else ("dataset" if ds_cnt else ("tmp" if tmp_cnt else "empty"))
     return {
         "comfyReady": len(COMFY_PROCS) > 0,
         "installedCustomNodes": installed[:40],
         "missingCustomNodes": missing,
         "activePackId": None,
-        "stagedFileCount": len((scan_data or {}).get("storageFiles") or []),
-        "hasVae": bool(models_map.get("vae")),
+        "stagedFileCount": len(sfiles),
+        "datasetMountedCount": ds_cnt,
+        "datasetMountedModels": list(DATASET_MOUNTED_MODELS)[:40],
+        "modelPackSource": pack_src,
+        "hasVae": bool(models_map.get("vaes")),
         "hasTextEncoder": bool(models_map.get("text_encoders") or models_map.get("clip")),
         "hasDetailer": bool(models_map.get("ultralytics") or models_map.get("sams")),
-        "hasControlNet": bool(models_map.get("controlnet") or models_map.get("ipadapter")),
+        "hasControlNet": bool(models_map.get("controlnets") or models_map.get("ipadapters")),
     }
 
 def _tail_comfy_logs(max_lines=8):
@@ -5161,6 +5364,12 @@ while True:
             break
 
     if all_ready and CURRENT_STEP < 5:
+        for _wp in active_ports:
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{_wp}/object_info", timeout=15):
+                    pass
+            except Exception:
+                pass
         log_event(f"ComfyUI ONLINE in {round(time.time() - t_boot_start, 1)}s!", category="COMFYUI", level="SUCCESS")
 
     if (any_ready or (time.time() - t_loop_start) > 45) and should_upload_cache and rclone_ok and not upload_started:

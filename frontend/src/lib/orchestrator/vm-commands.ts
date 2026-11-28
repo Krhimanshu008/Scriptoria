@@ -4,6 +4,7 @@ export type VmCommandAction =
   | "STAGE_LLM"
   | "LOAD_LLM"
   | "UNLOAD_LLM"
+  | "LOAD_IMAGE_MODEL"
   | "FREE_VRAM"
   | "KEEP_ALIVE"
   | "BUILD_SM75_ENGINE";
@@ -27,6 +28,10 @@ export interface VmCommandPayload {
   approxDiskGb?: number;
   useDflash2?: boolean;
   saveToWorking?: boolean;
+  checkpoint?: string;
+  diffusionModel?: string;
+  textEncoder?: string;
+  vae?: string;
 }
 
 export interface VmCommandAckInput {

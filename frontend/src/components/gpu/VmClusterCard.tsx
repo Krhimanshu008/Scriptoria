@@ -4,7 +4,11 @@ import {
   CANONICAL_LLM_PRESET,
   getDefaultPresetForLlmProfile,
 } from "@/lib/llm/llm-model-presets";
-import { getImagePacksForProfile } from "@/lib/catalog/image-model-packs";
+import {
+  getImagePacksForProfile,
+  IMAGE_DATASET_PRESETS,
+  getRecommendedDatasetsForProfile,
+} from "@/lib/catalog/image-model-packs";
 
 import React, { useState } from "react";
 import Link from "next/link";
@@ -161,6 +165,7 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
   const isLlmProfile = isLlmWorkerProfile(activeProfile.id);
   const defaultLlmPreset = getDefaultPresetForLlmProfile(activeProfile.id);
   const [selectedPackId, setSelectedPackId] = useState<string>("");
+  const [selectedDatasetPresetId, setSelectedDatasetPresetId] = useState<string>("qwen-img-shared");
   const [selectedImageSlug, setSelectedImageSlug] = useState<string>("");
   const [showSingleFilePicker, setShowSingleFilePicker] = useState(false);
   const [showDiskFiles, setShowDiskFiles] = useState(false);
@@ -284,6 +289,35 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
     await patchBootConfig(primaryTarget, { kaggleDatasets: next }, `Detached ${slug}`);
   }
 
+  async function handleTriggerImageDatasetBuild(presetId: string) {
+    if (!primaryTarget || buildingFastboot) return;
+    setBuildingFastboot(true);
+    try {
+      const res = await fetch(`/api/vm/${encodeURIComponent(primaryTarget)}/build-fastboot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          buildKind: "image_dataset",
+          presetId,
+        }),
+      });
+      const body = await res.json();
+      if (!res.ok) {
+        toast.error(body.error || "Failed to queue 0-GPU image dataset build");
+        return;
+      }
+      if (typeof body.url === "string") {
+        setFastbootBuildUrl(body.url);
+      }
+      toast.success(
+        `Queued 0-GPU Image Dataset builder (${body.suggestedDatasetSlug || presetId})! Save Output → New Dataset when done.`
+      );
+      onRefresh();
+    } finally {
+      setBuildingFastboot(false);
+    }
+  }
+
   async function handleTriggerDatasetBuild() {
     if (!primaryTarget || buildingFastboot) return;
     setBuildingFastboot(true);
@@ -335,7 +369,9 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
       | "keep_alive"
       | "free_vram"
       | "stage_image_model"
-      | "stage_image_pack",
+      | "stage_image_pack"
+      | "load_image_model"
+      | "load_image_pack",
     extra?: { slug?: string; packId?: string; category?: string; filename?: string; force?: boolean }
   ) {
     if (!primaryTarget || modelControlLoading) return;
@@ -364,7 +400,9 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
       } else if (action === "keep_alive") {
         toast.success(`Sent Watchdog +Keep Alive ping to ${primaryTarget.toUpperCase()}.`);
       } else if (action === "free_vram") {
-        toast.success(`Cleared ComfyUI model cache & VRAM on ${primaryTarget.toUpperCase()}.`);
+        toast.success(`Unloaded ComfyUI VRAM on ${primaryTarget.toUpperCase()} (models remain cached on disk).`);
+      } else if (action === "load_image_pack" || action === "load_image_model") {
+        toast.success(`Loading ${body.loadedTarget || "image model"} into GPU VRAM on ${primaryTarget.toUpperCase()}...`);
       } else if (action === "stage_image_model") {
         toast.success(
           body.result?.status === "skipped"
@@ -1035,6 +1073,55 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
             </div>
             {!anyActive && (
               <div className="space-y-1.5">
+                {!isLlmProfile && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <select
+                      value={selectedDatasetPresetId}
+                      onChange={(e) => setSelectedDatasetPresetId(e.target.value)}
+                      className="h-6 min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 font-mono text-[10px] text-zinc-200"
+                    >
+                      {IMAGE_DATASET_PRESETS.map((dp) => (
+                        <option key={dp.id} value={dp.id} className="bg-zinc-900">
+                          {dp.label}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      disabled={buildingFastboot || !kaggleAccount?.configured}
+                      onClick={() => handleTriggerImageDatasetBuild(selectedDatasetPresetId)}
+                      className="inline-flex h-6 items-center gap-1 rounded border border-violet-500/35 bg-violet-500/15 px-2 font-mono text-[10px] text-violet-200 hover:bg-violet-500/25 disabled:opacity-40"
+                      title="Build 0-GPU Image Model Pack Dataset (<= 19.2 GiB)"
+                    >
+                      <Zap className="h-2.5 w-2.5" />
+                      Build Model Dataset (0 GPU)
+                    </button>
+                    {kaggleAccount?.username && (
+                      <button
+                        type="button"
+                        disabled={savingConfig}
+                        onClick={() =>
+                          patchBootConfig(
+                            primaryTarget,
+                            {
+                              workerProfile: "IMAGE_DIT_DUAL_T4",
+                              kaggleDatasets: getRecommendedDatasetsForProfile(
+                                kaggleAccount.username!,
+                                "IMAGE_DIT_DUAL_T4",
+                                "qwen_image"
+                              ),
+                            },
+                            "Attached Qwen Image Stack + switched to IMAGE_DIT_DUAL_T4"
+                          )
+                        }
+                        className="h-6 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                        title="Switch to IMAGE_DIT_DUAL_T4 and attach Qwen Image composable datasets"
+                      >
+                        + Attach Qwen Stack
+                      </button>
+                    )}
+                  </div>
+                )}
                 {fastbootBuildUrl && (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-200">
                     <span>
@@ -1292,13 +1379,29 @@ export const VmClusterCard: React.FC<VmClusterCardProps> = ({
                   </button>
                   <button
                     type="button"
+                    disabled={Boolean(modelControlLoading) || !effectivePackId}
+                    onClick={() =>
+                      handleModelControl("load_image_pack", {
+                        packId: effectivePackId,
+                      })
+                    }
+                    className="inline-flex h-7 items-center gap-1 rounded border border-violet-500/45 bg-violet-600/20 px-2.5 text-[10px] font-medium text-violet-200 hover:bg-violet-600/35 disabled:opacity-45"
+                    title="Load staged pack weights into ComfyUI GPU VRAM"
+                  >
+                    {modelControlLoading === "load_image_pack" && (
+                      <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                    )}
+                    Load VRAM
+                  </button>
+                  <button
+                    type="button"
                     disabled={Boolean(modelControlLoading)}
                     onClick={() => handleModelControl("free_vram")}
                     className="inline-flex h-7 items-center gap-1 rounded border border-amber-500/35 bg-amber-500/10 px-2 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-45"
-                    title="Call ComfyUI /free to unload checkpoint & clear VRAM"
+                    title="Call ComfyUI /free to unload models from VRAM back to disk"
                   >
                     {modelControlLoading === "free_vram" && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
-                    Free VRAM
+                    Unload VRAM
                   </button>
                 </div>
 

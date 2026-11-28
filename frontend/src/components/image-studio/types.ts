@@ -42,7 +42,9 @@ export interface ImageAncillaryReadiness {
     missingNodes: string[];
   };
   modelPack: {
-    status: "hot" | "staging" | "staged" | "empty" | "offline";
+    status: "hot" | "dataset" | "staging" | "staged" | "empty" | "offline";
+    source?: "dataset" | "tmp" | "mixed" | "empty";
+    datasetMountedCount?: number;
     hotModels: string[];
     stagedCount: number;
     recommendedPackId: string | null;

@@ -169,9 +169,13 @@ export async function GET() {
           ? ("hot" as const)
           : primaryMeta?.activeTransfer
           ? ("staging" as const)
+          : (primaryMeta?.comfyAncillary?.datasetMountedCount ?? 0) > 0
+          ? ("dataset" as const)
           : storageFiles.length > 0
           ? ("staged" as const)
           : ("empty" as const),
+        source: primaryMeta?.comfyAncillary?.modelPackSource ?? (storageFiles.length > 0 ? "tmp" : "empty"),
+        datasetMountedCount: primaryMeta?.comfyAncillary?.datasetMountedCount ?? 0,
         hotModels: hotModelsList,
         stagedCount: storageFiles.length,
         recommendedPackId: compatiblePacks[0]?.id ?? null,

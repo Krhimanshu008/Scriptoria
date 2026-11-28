@@ -177,6 +177,14 @@ export interface ComfyAncillaryTelemetry {
   missingCustomNodes: string[];
   activePackId: string | null;
   stagedFileCount: number;
+  datasetMountedCount?: number;
+  datasetMountedModels?: Array<{
+    category: string;
+    filename: string;
+    dataset: string;
+    sizeBytes: number;
+  }>;
+  modelPackSource?: "dataset" | "tmp" | "mixed" | "empty";
   hasVae: boolean;
   hasTextEncoder: boolean;
   hasDetailer: boolean;
@@ -202,7 +210,7 @@ export interface BootMetadata {
   hotModels?: Record<string, string[]>;
   disk?: { totalGb: number; usedGb: number; freeGb: number } | null;
   cachedModels?: Record<string, string[]>;
-  storageFiles?: Array<{ category: string; name: string; sizeBytes: number }>;
+  storageFiles?: Array<{ category: string; name: string; sizeBytes: number; source?: "dataset" | "tmp" }>;
   activeTransfer?: {
     filename: string;
     category?: string;

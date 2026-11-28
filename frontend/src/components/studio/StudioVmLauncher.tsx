@@ -31,7 +31,17 @@ import {
   CANONICAL_LLM_PRESET_ID,
   CANONICAL_LLM_PROFILE_ID,
 } from "@/lib/llm/llm-model-presets";
-import { getImagePacksForProfile } from "@/lib/catalog/image-model-packs";
+import {
+  getImagePacksForProfile,
+  IMAGE_DATASET_PRESETS,
+  getComfyEnvDatasetSuffix,
+  getRecommendedDatasetsForProfile,
+} from "@/lib/catalog/image-model-packs";
+import { SEED_MODEL_CATALOG } from "@/lib/catalog/seed-catalog";
+
+const CATALOG_FILENAME_BY_SLUG = new Map(
+  SEED_MODEL_CATALOG.map((m) => [m.slug, m.filename.toLowerCase()])
+);
 import {
   Dialog,
   DialogContent,
@@ -299,7 +309,8 @@ export function KaggleVmLauncherDialog({
   const [datasetDrafts, setDatasetDrafts] = useState<Record<string, string>>({});
   const [savingDatasetAlias, setSavingDatasetAlias] = useState<string | null>(null);
   const [buildingDatasetAlias, setBuildingDatasetAlias] = useState<string | null>(null);
-  const [datasetBuildUrls, setDatasetBuildUrls] = useState<Record<string, string>>({});
+  const [datasetBuildUrls, setDatasetBuildUrls] = useState<Record<string, { url: string; label: string }>>({});
+  const [selectedImgDatasetPreset, setSelectedImgDatasetPreset] = useState<string>("qwen-img-shared");
   const [togglingAutoloadAlias, setTogglingAutoloadAlias] = useState<string | null>(null);
 
   const resolvedMode: "image" | "llm" =
@@ -363,7 +374,7 @@ export function KaggleVmLauncherDialog({
       const res = await fetch(`/api/vm/${encodeURIComponent(acc.primaryTarget)}/build-fastboot`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ profileId }),
+        body: JSON.stringify({ buildKind: "comfy_env", profileId }),
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok) {
@@ -371,9 +382,38 @@ export function KaggleVmLauncherDialog({
         return;
       }
       if (typeof body.url === "string") {
-        setDatasetBuildUrls((prev) => ({ ...prev, [acc.alias]: body.url }));
+        setDatasetBuildUrls((prev) => ({
+          ...prev,
+          [acc.alias]: { url: body.url, label: body.suggestedDatasetSlug || `Comfy Env (${profileId})` },
+        }));
       }
       toast.success("Queued 0-GPU Comfy FastBoot Env build! Save Output -> New Dataset when finished.");
+      await refreshCluster();
+    } finally {
+      setBuildingDatasetAlias(null);
+    }
+  }
+
+  async function triggerBuildImageModelDataset(acc: EnrichedKaggleAccount, presetId: string) {
+    setBuildingDatasetAlias(acc.alias);
+    try {
+      const res = await fetch(`/api/vm/${encodeURIComponent(acc.primaryTarget)}/build-fastboot`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ buildKind: "image_dataset", presetId }),
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast.error(body.error || "Failed queueing 0-GPU Image Dataset builder");
+        return;
+      }
+      if (typeof body.url === "string") {
+        setDatasetBuildUrls((prev) => ({
+          ...prev,
+          [acc.alias]: { url: body.url, label: body.suggestedDatasetSlug || presetId },
+        }));
+      }
+      toast.success(`Queued 0-GPU Image Dataset (${body.suggestedDatasetSlug || presetId})! Save Output -> New Dataset when done.`);
       await refreshCluster();
     } finally {
       setBuildingDatasetAlias(null);
@@ -397,7 +437,10 @@ export function KaggleVmLauncherDialog({
         return;
       }
       if (typeof body.url === "string") {
-        setDatasetBuildUrls((prev) => ({ ...prev, [acc.alias]: body.url }));
+        setDatasetBuildUrls((prev) => ({
+          ...prev,
+          [acc.alias]: { url: body.url, label: "Qwen3.8-27B LLM Dataset" },
+        }));
       }
       toast.success("Queued 0-GPU Qwen3.8-27B Dataset build! Save Output -> New Dataset when finished.");
       await refreshCluster();
@@ -929,7 +972,9 @@ export function KaggleVmLauncherDialog({
                           ) : (
                             <>
                               {acc.username &&
-                                !acc.kaggleDatasets.includes(`${acc.username}/scriptoria-comfy-env`) && (
+                                !acc.kaggleDatasets.includes(
+                                  `${acc.username}/${getComfyEnvDatasetSuffix(effectiveProfile)}`
+                                ) && (
                                   <button
                                     type="button"
                                     disabled={savingDatasetAlias === acc.alias}
@@ -938,15 +983,46 @@ export function KaggleVmLauncherDialog({
                                         acc,
                                         [
                                           ...acc.kaggleDatasets,
-                                          `${acc.username}/scriptoria-comfy-env`,
+                                          `${acc.username}/${getComfyEnvDatasetSuffix(effectiveProfile)}`,
                                         ].slice(0, 6)
                                       )
                                     }
                                     className="h-6 rounded border border-cyan-500/35 bg-cyan-500/10 px-2 font-mono text-[10px] text-cyan-200 hover:bg-cyan-500/20"
                                   >
-                                    + {acc.username}/scriptoria-comfy-env
+                                    + {acc.username}/{getComfyEnvDatasetSuffix(effectiveProfile)}
                                   </button>
                                 )}
+                              {acc.username && (
+                                <button
+                                  type="button"
+                                  disabled={savingDatasetAlias === acc.alias}
+                                  onClick={async () => {
+                                    setProfileOverrides((prev) => ({
+                                      ...prev,
+                                      [acc.alias]: "IMAGE_DIT_DUAL_T4",
+                                    }));
+                                    await fetch(`/api/vm/${encodeURIComponent(acc.primaryTarget)}/profile`, {
+                                      method: "PATCH",
+                                      headers: { "Content-Type": "application/json" },
+                                      body: JSON.stringify({
+                                        applyToGroup: true,
+                                        workerProfile: "IMAGE_DIT_DUAL_T4",
+                                        kaggleDatasets: getRecommendedDatasetsForProfile(
+                                          acc.username!,
+                                          "IMAGE_DIT_DUAL_T4",
+                                          "qwen_image"
+                                        ),
+                                      }),
+                                    });
+                                    toast.success("Attached Qwen Image Stack + IMAGE_DIT_DUAL_T4");
+                                    await refreshCluster();
+                                  }}
+                                  className="h-6 rounded border border-emerald-500/35 bg-emerald-500/10 px-2 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                                  title="Attach comfy-env-dit + Qwen Shared TE + Qwen 2.1/2512 datasets and switch to IMAGE_DIT_DUAL_T4"
+                                >
+                                  + Attach Qwen Stack
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 disabled={buildingDatasetAlias === acc.alias}
@@ -959,7 +1035,7 @@ export function KaggleVmLauncherDialog({
                                 ) : (
                                   <Zap className="h-2.5 w-2.5" />
                                 )}
-                                + Build 0-GPU Comfy Env
+                                + Build Comfy Env
                               </button>
                             </>
                           )}
@@ -998,40 +1074,98 @@ export function KaggleVmLauncherDialog({
                       )}
                     </div>
 
-                    {/* Image Model Pack Footprints & Pre-Warm */}
+                    {/* Image Model Pack Footprints & 0-GPU Dataset Builder */}
                     {!isLlmMode && (
-                      <div className="flex flex-wrap items-center gap-1.5 border-t border-white/5 pt-1.5">
-                        <span className="text-zinc-500">Packs ({effectiveProfile}):</span>
-                        {getImagePacksForProfile(effectiveProfile)
-                          .slice(0, 3)
-                          .map((pack) => {
-                            const cachedFiles = acc.vms.flatMap(
-                              (v) => v.bootMetadata?.storageFiles || []
-                            );
-                            const cachedSet = new Set(
-                              cachedFiles.map((f) => f.name.split("/").pop()?.toLowerCase() || "")
-                            );
-                            const cachedCount = pack.slugs.filter((s) =>
-                              Array.from(cachedSet).some((fn) => fn.includes(s.split("-")[0]))
-                            ).length;
-                            return (
-                              <span
-                                key={pack.id}
-                                className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300"
-                                title={pack.notes}
-                              >
-                                {pack.shortLabel} (~{pack.approxDiskGb}G · {cachedCount}/{pack.slugs.length})
+                      <div className="space-y-1.5 border-t border-white/5 pt-1.5">
+                        {(effectiveProfile === "BASE_COMFY" || effectiveProfile === "IMAGE_CORE") &&
+                          acc.kaggleDatasets.some((d) => /qwen|gguf|flux3|moss/i.test(d)) && (
+                            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-amber-500/40 bg-amber-950/35 px-2 py-1 text-[10px] text-amber-200">
+                              <span>
+                                Qwen GGUF / 2.1 DiT requires <strong>IMAGE_DIT_DUAL_T4</strong> (or{" "}
+                                <strong>IMAGE_GGUF_EDIT</strong>) — {effectiveProfile} lacks ComfyUI-GGUF &amp; MultiGPU.
                               </span>
-                            );
-                          })}
+                              {!acc.isOnline && !acc.isStarting && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setProfileOverrides((prev) => ({
+                                      ...prev,
+                                      [acc.alias]: "IMAGE_DIT_DUAL_T4",
+                                    }))
+                                  }
+                                  className="rounded border border-amber-400/50 bg-amber-500/20 px-1.5 py-0.5 font-mono text-[9px] font-semibold text-amber-100 hover:bg-amber-500/30"
+                                >
+                                  Switch → IMAGE_DIT_DUAL_T4
+                                </button>
+                              )}
+                            </div>
+                          )}
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-zinc-500">Packs ({effectiveProfile}):</span>
+                          {getImagePacksForProfile(effectiveProfile)
+                            .slice(0, 3)
+                            .map((pack) => {
+                              const cachedFiles = acc.vms.flatMap(
+                                (v) => v.bootMetadata?.storageFiles || []
+                              );
+                              const cachedSet = new Set(
+                                cachedFiles.map(
+                                  (f) => f.name.split("/").pop()?.toLowerCase() || ""
+                                )
+                              );
+                              const hasDsFile = cachedFiles.some((f) => f.source === "dataset");
+                              const cachedCount = pack.slugs.filter((s) => {
+                                const exactFn = CATALOG_FILENAME_BY_SLUG.get(s);
+                                return exactFn ? cachedSet.has(exactFn) : false;
+                              }).length;
+                              return (
+                                <span
+                                  key={pack.id}
+                                  className="inline-flex items-center gap-1 rounded border border-zinc-800 bg-zinc-900/90 px-1.5 py-0.5 font-mono text-[9px] text-zinc-300"
+                                  title={pack.notes}
+                                >
+                                  {pack.shortLabel} (~{pack.approxDiskGb}G · {cachedCount}/{pack.slugs.length}
+                                  {cachedCount > 0 ? (hasDsFile ? " DS" : " TMP") : ""})
+                                </span>
+                              );
+                            })}
+                        </div>
+
+                        {!acc.isOnline && !acc.isStarting && (
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <select
+                              value={selectedImgDatasetPreset}
+                              onChange={(e) => setSelectedImgDatasetPreset(e.target.value)}
+                              className="h-6 min-w-0 flex-1 rounded border border-zinc-800 bg-zinc-900 px-1.5 font-mono text-[9.5px] text-zinc-200"
+                            >
+                              {IMAGE_DATASET_PRESETS.map((dp) => (
+                                <option key={dp.id} value={dp.id} className="bg-zinc-900">
+                                  {dp.label}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={buildingDatasetAlias === acc.alias}
+                              onClick={() =>
+                                triggerBuildImageModelDataset(acc, selectedImgDatasetPreset)
+                              }
+                              className="inline-flex h-6 items-center gap-1 rounded border border-violet-500/35 bg-violet-500/15 px-2 font-mono text-[9.5px] text-violet-200 hover:bg-violet-500/25 disabled:opacity-45"
+                            >
+                              <Zap className="h-2.5 w-2.5" />
+                              + Build 0-GPU Image Dataset
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
 
                     {buildUrl && (
                       <div className="flex items-center justify-between rounded border border-indigo-500/30 bg-indigo-500/10 px-2 py-1 text-[10px] text-indigo-200">
-                        <span>0-GPU Qwen Dataset build queued. Save Output → New Dataset:</span>
+                        <span>0-GPU Dataset build queued ({buildUrl.label}). Save Output → New Dataset:</span>
                         <a
-                          href={buildUrl}
+                          href={buildUrl.url}
                           target="_blank"
                           rel="noreferrer"
                           className="inline-flex items-center gap-1 font-mono font-semibold text-cyan-300 underline hover:text-white"

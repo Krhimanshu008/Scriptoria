@@ -1853,11 +1853,11 @@ export const SEED_WORKFLOW_TEMPLATES: SeedWorkflowSpec[] = [
     description:
       "Qwen-Image 2.1 Turbo INT8 ConvRot on gpu:0 + Qwen3.5-9B PE TE on gpu:1 for crisp East-Asian story art, reference strength, and typography.",
     vramRequiredGb: 20.5,
-    requiredModels: ["qwen-image-2-1-turbo-int8-convrot", "qwen35-9b-qwen21-pe-t2i-int8", "qwen-image-2-1-vae"],
+    requiredModels: ["qwen-image-2-1-turbo-int8-convrot", "qwen35-9b-qwen21-pe-i2i-int8", "qwen-image-2-1-vae"],
     requiredNodes: ["UNETLoader", "CLIPLoader", "VAELoader", "SelectModelDevice", "SelectCLIPDevice", "SelectVAEDevice", "CLIPTextEncode", "KSampler", "VAEDecode", "SaveImage"],
     apiGraphTemplate: {
       "1": { class_type: "UNETLoader", inputs: { unet_name: "qwen_image_2.1_turbo_int8_convrot.safetensors", weight_dtype: "default" } },
-      "2": { class_type: "CLIPLoader", inputs: { clip_name: "qwen3.5_9b_qwen_image_2.1_pe_t2i.int8_convrot.safetensors", type: "qwen_image" } },
+      "2": { class_type: "CLIPLoader", inputs: { clip_name: "qwen3.5_9b_qwen_image_2.1_pe_i2i.int8_convrot.safetensors", type: "qwen_image" } },
       "3": { class_type: "VAELoader", inputs: { vae_name: "qwen_image_2.1_vae_bf16.safetensors" } },
       "4": { class_type: "SelectModelDevice", inputs: { model: ["1", 0], device: "gpu:0" } },
       "5": { class_type: "SelectCLIPDevice", inputs: { clip: ["2", 0], device: "gpu:1" } },

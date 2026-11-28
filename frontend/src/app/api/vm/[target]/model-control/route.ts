@@ -135,14 +135,15 @@ export async function POST(
       await ensureUserCatalogSeeded(user.userId);
       const bootMeta = parseBootMetadata(vm.bootMetadataJson);
       const existingNames = new Set(
-        (bootMeta?.storageFiles || []).map((f) => f.name.toLowerCase())
+        (bootMeta?.storageFiles || []).map((f) => f.name.split("/").pop()?.toLowerCase() || "")
       );
       const packAssets = await prisma.modelAsset.findMany({
         where: { userId: user.userId, slug: { in: pack.slugs } },
         select: { slug: true, filename: true, sizeBytes: true },
       });
       const estimatedRemainingGb = packAssets.reduce((acc, a) => {
-        if (existingNames.has(a.filename.toLowerCase())) return acc;
+        const baseFn = a.filename.split("/").pop()?.toLowerCase() || "";
+        if (existingNames.has(baseFn)) return acc;
         return acc + (a.sizeBytes ? a.sizeBytes / 1024 ** 3 : pack.approxDiskGb / pack.slugs.length);
       }, 0);
       const diskFreeGb = bootMeta?.disk?.freeGb;
@@ -219,6 +220,71 @@ export async function POST(
         packLabel: pack.shortLabel,
         results,
         summary: { total: pack.slugs.length, started, skipped, failed },
+      });
+    }
+
+    if (action === "load_image_model" || action === "load_image_pack") {
+      await ensureUserCatalogSeeded(user.userId);
+      const pack = action === "load_image_pack" ? resolveImagePackById(body.packId) : null;
+      if (action === "load_image_pack" && !pack) {
+        return NextResponse.json({ error: "Specify a valid packId to load." }, { status: 400 });
+      }
+      const assets = pack
+        ? await prisma.modelAsset.findMany({
+            where: { userId: user.userId, slug: { in: pack.slugs } },
+          })
+        : [];
+      const ckptAsset = assets.find((a) => a.category === "checkpoints");
+      const unetAsset = assets.find(
+        (a) => a.category === "unet" || a.category === "diffusion_models"
+      );
+      const teAsset = assets.find(
+        (a) => a.category === "text_encoders" || a.category === "clip"
+      );
+      const vaeAsset = assets.find((a) => a.category === "vae");
+
+      const checkpoint =
+        ckptAsset?.filename ||
+        (!unetAsset && body.category === "checkpoints" ? body.filename : undefined);
+      const diffusionModel =
+        unetAsset?.filename ||
+        (body.category === "unet" || body.category === "diffusion_models"
+          ? body.filename
+          : undefined);
+      const textEncoder = teAsset?.filename;
+      const vae = vaeAsset?.filename;
+
+      if (!checkpoint && !diffusionModel) {
+        return NextResponse.json(
+          { error: "Specify a checkpoint, diffusionModel filename, or valid packId to load into VRAM." },
+          { status: 400 }
+        );
+      }
+
+      const cmd = await enqueueVmCommand({
+        vmInstanceId: vm.id,
+        userId: user.userId,
+        sessionGroup: vm.sessionGroup,
+        target: vm.target,
+        action: "LOAD_IMAGE_MODEL",
+        payload: {
+          checkpoint,
+          diffusionModel,
+          textEncoder,
+          vae,
+        },
+      });
+      await appendSystemLog({
+        userId: user.userId,
+        vmInstanceId: vm.id,
+        category: "ACTION",
+        level: "INFO",
+        message: `Queued VRAM load for ${checkpoint || diffusionModel} on ${vm.target}.`,
+      });
+      return NextResponse.json({
+        ok: true,
+        command: cmd,
+        loadedTarget: checkpoint || diffusionModel,
       });
     }
 

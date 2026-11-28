@@ -45,12 +45,14 @@ interface ImageMissionControlHudProps {
   activeAccount: EnrichedKaggleAccount | null;
   switchingTopo: boolean;
   freeingVram: boolean;
+  loadingVram: boolean;
   stagingPack: boolean;
   onOpenLauncher: () => void;
   onRefreshHealth: () => void;
   onSwitchTopology: (mode: DualT4TopologyMode) => void;
   onKeepAlive: () => void;
   onFreeVram: () => void;
+  onLoadRecommendedPack: (packId: string) => void;
   onStageRecommendedPack: (packId: string) => void;
 }
 
@@ -74,12 +76,14 @@ export function ImageMissionControlHud({
   activeAccount,
   switchingTopo,
   freeingVram,
+  loadingVram,
   stagingPack,
   onOpenLauncher,
   onRefreshHealth,
   onSwitchTopology,
   onKeepAlive,
   onFreeVram,
+  onLoadRecommendedPack,
   onStageRecommendedPack,
 }: ImageMissionControlHudProps) {
   const {
@@ -298,19 +302,38 @@ export function ImageMissionControlHud({
             Auto QA {autoVlmQa ? "ON" : "OFF"}
           </button>
 
+          {isOnline && ancillary?.modelPack.recommendedPackId && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => onLoadRecommendedPack(ancillary.modelPack.recommendedPackId!)}
+              disabled={loadingVram}
+              className="h-7 border-violet-500/45 bg-violet-950/35 px-2 text-[11px] text-violet-200 hover:bg-violet-900/40"
+              title="Pre-load staged pack weights into ComfyUI GPU VRAM"
+            >
+              {loadingVram ? (
+                <Loader2 className="mr-1 size-3 animate-spin" />
+              ) : (
+                <Zap className="mr-1 size-3 text-violet-300" />
+              )}
+              Load VRAM
+            </Button>
+          )}
+
           <Button
             size="sm"
             variant="outline"
             onClick={onFreeVram}
             disabled={!isOnline || freeingVram}
             className="h-7 border-zinc-700 bg-zinc-900 px-2 text-[11px] text-zinc-200 hover:bg-zinc-800"
+            title="Call ComfyUI /free to unload models from VRAM back to disk"
           >
             {freeingVram ? (
               <Loader2 className="mr-1 size-3 animate-spin" />
             ) : (
               <Trash2 className="mr-1 size-3 text-amber-400" />
             )}
-            Free VRAM
+            Unload VRAM
           </Button>
 
           <Button
@@ -573,15 +596,25 @@ export function ImageMissionControlHud({
                   ? "border-amber-500/40 bg-amber-950/30 text-amber-200"
                   : "border-zinc-800 bg-zinc-900 text-zinc-400"
               }`}
+              title={
+                ancillary?.engine.missingNodes?.length
+                  ? `Missing custom nodes: ${ancillary.engine.missingNodes.join(", ")}`
+                  : undefined
+              }
             >
               <HeartPulse className="size-2.5" />
               {ancillary?.engine.label || "Engine: Offline"}
+              {ancillary?.engine.missingNodes?.length ? (
+                <span className="text-amber-300">
+                  · Missing {ancillary.engine.missingNodes[0]}
+                </span>
+              ) : null}
             </span>
 
             {/* 2. Model Pack */}
             <span
               className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 ${
-                ancillary?.modelPack.status === "hot"
+                ancillary?.modelPack.status === "hot" || ancillary?.modelPack.status === "dataset"
                   ? "border-emerald-500/35 bg-emerald-950/30 text-emerald-300"
                   : ancillary?.modelPack.status === "staged" || ancillary?.modelPack.status === "staging"
                   ? "border-cyan-500/35 bg-cyan-950/30 text-cyan-200"
@@ -591,10 +624,14 @@ export function ImageMissionControlHud({
               Pack:{" "}
               {ancillary?.modelPack.status === "hot"
                 ? "HOT VRAM"
+                : ancillary?.modelPack.status === "dataset"
+                ? `Dataset (${ancillary.modelPack.datasetMountedCount ?? ancillary.modelPack.stagedCount} · 0s)`
                 : ancillary?.modelPack.status === "staging"
                 ? "Staging..."
                 : ancillary?.modelPack.status === "staged"
-                ? `${ancillary.modelPack.stagedCount} Staged`
+                ? ancillary.modelPack.source === "mixed"
+                  ? `Mixed (${ancillary.modelPack.datasetMountedCount ?? 0} DS + /tmp)`
+                  : `Staged /tmp (${ancillary.modelPack.stagedCount})`
                 : "Empty"}
               {isOnline &&
                 ancillary?.modelPack.status === "empty" &&

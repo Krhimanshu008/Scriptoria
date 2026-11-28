@@ -5,6 +5,7 @@ import { getUserGDriveCredential } from "@/lib/gdrive/client";
 import { GDriveModelStreamer } from "@/lib/orchestrator/rclone-client";
 import { VmGateway } from "@/lib/orchestrator/vm-gateway";
 import { appendSystemLog } from "@/lib/logs/logger";
+import { parseBootMetadata } from "@/lib/orchestrator/vm-helpers";
 import type { VmInstance } from "@prisma/client";
 
 export interface EnsureModelResult {
@@ -97,8 +98,21 @@ export async function ensureModelReadyOnVm(params: {
 
   const hasDrive = Boolean(gdriveCred?.parsed.access_token || gdriveCred?.parsed.refresh_token);
   if (!vm.publicUrl) {
-    const boot = JSON.parse(vm.bootMetadataJson || "{}");
-    if (!vm.vmSecret || !boot.modelFetch || !vm.lastHeartbeat || Date.now() - vm.lastHeartbeat.getTime() > 120_000) {
+    const bootMeta = parseBootMetadata(vm.bootMetadataJson);
+    const cachedHit = (bootMeta?.storageFiles || []).find(
+      (f) => f.name.split("/").pop()?.toLowerCase() === asset.filename.toLowerCase()
+    );
+    if (cachedHit) {
+      return {
+        status: "skipped",
+        alreadyCached: true,
+        source: cachedHit.source === "dataset" ? "dataset" : "cache",
+        file: asset.filename,
+        category: asset.category,
+        target: vm.target,
+      };
+    }
+    if (!vm.vmSecret || !bootMeta?.modelFetch || !vm.lastHeartbeat || Date.now() - vm.lastHeartbeat.getTime() > 120_000) {
       throw new Error("This headless worker is unavailable for model fetches. Start an updated worker.");
     }
     if (!asset.id) throw new Error("Add this file to the Models catalog first.");

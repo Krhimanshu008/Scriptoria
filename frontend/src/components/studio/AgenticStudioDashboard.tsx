@@ -55,6 +55,7 @@ function AgenticStudioDashboardInner() {
   const [launcherOpen, setLauncherOpen] = useState(false);
   const [switchingTopo, setSwitchingTopo] = useState(false);
   const [freeingVram, setFreeingVram] = useState(false);
+  const [loadingVram, setLoadingVram] = useState(false);
   const [stagingPack, setStagingPack] = useState(false);
   const setSelectedTarget = useClusterStore((s) => s.setSelectedTarget);
 
@@ -157,13 +158,35 @@ function AgenticStudioDashboardInner() {
         body: JSON.stringify({ action: "free_vram" }),
       });
       if (res.ok) {
-        toast.success("Queued ComfyUI /free VRAM cleanup");
+        toast.success("Queued ComfyUI /free VRAM unload");
         void refetchHealth();
       } else {
-        toast.error("Failed to queue VRAM cleanup");
+        toast.error("Failed to unload VRAM");
       }
     } finally {
       setFreeingVram(false);
+    }
+  }
+
+  async function handleLoadRecommendedPack(packId: string) {
+    const tgt = imageHealth?.target || activePod?.primaryTarget;
+    if (!tgt) return;
+    setLoadingVram(true);
+    try {
+      const res = await fetch(`/api/vm/${encodeURIComponent(tgt)}/model-control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "load_image_pack", packId }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        toast.success(`Loading ${data.loadedTarget || packId} into GPU VRAM...`);
+        void refetchHealth();
+      } else {
+        toast.error(data.error || "Failed to load model into VRAM");
+      }
+    } finally {
+      setLoadingVram(false);
     }
   }
 
@@ -197,12 +220,14 @@ function AgenticStudioDashboardInner() {
         activeAccount={activePod}
         switchingTopo={switchingTopo}
         freeingVram={freeingVram}
+        loadingVram={loadingVram}
         stagingPack={stagingPack}
         onOpenLauncher={() => setLauncherOpen(true)}
         onRefreshHealth={() => void refetchHealth()}
         onSwitchTopology={handleSwitchTopology}
         onKeepAlive={handleKeepAlive}
         onFreeVram={handleFreeVram}
+        onLoadRecommendedPack={handleLoadRecommendedPack}
         onStageRecommendedPack={handleStageRecommendedPack}
       />
 

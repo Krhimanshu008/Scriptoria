@@ -72,6 +72,7 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
   const [multiGpuMode, setMultiGpuMode] = useState(false);
   const [selectedTargets, setSelectedTargets] = useState<string[]>([]);
   const [freeingVram, setFreeingVram] = useState(false);
+  const [loadingVram, setLoadingVram] = useState(false);
   const [expandingDirector, setExpandingDirector] = useState(false);
   const [qaRunningKey, setQaRunningKey] = useState<string | null>(null);
   const [qaResultsByKey, setQaResultsByKey] = useState<Record<string, VlmQaResult>>({});
@@ -166,11 +167,43 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
       });
       const json = await res.json();
       if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
-      toast.success(`Queued ComfyUI VRAM clear on ${target.toUpperCase()}`);
+      toast.success(`Unloaded ComfyUI VRAM on ${target.toUpperCase()} (models remain on disk)`);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Failed to free VRAM");
+      toast.error(err instanceof Error ? err.message : "Failed to unload VRAM");
     } finally {
       setFreeingVram(false);
+    }
+  }
+
+  async function handleLoadVram() {
+    if (!isTargetOnline || loadingVram || !checkpoint) return;
+    setLoadingVram(true);
+    try {
+      const isGguOrDit =
+        checkpoint.toLowerCase().endsWith(".gguf") ||
+        checkpoint.toLowerCase().includes("int8_convrot") ||
+        checkpoint.toLowerCase().includes("flux3") ||
+        checkpoint.toLowerCase().includes("moss");
+      const res = await fetch(`/api/vm/${encodeURIComponent(target)}/model-control`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "load_image_model",
+          category: isGguOrDit
+            ? checkpoint.toLowerCase().endsWith(".gguf")
+              ? "unet"
+              : "diffusion_models"
+            : "checkpoints",
+          filename: checkpoint,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      toast.success(`Loading ${checkpoint} into VRAM on ${target.toUpperCase()}...`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to load model into VRAM");
+    } finally {
+      setLoadingVram(false);
     }
   }
 
@@ -589,12 +622,21 @@ export function StudioWorkspace({ onOpenArchitect }: { onOpenArchitect?: () => v
               {storageData?.disk && <span className="font-mono text-zinc-400">· {storageData.disk.freeGb}GB free</span>}
               <button
                 type="button"
+                disabled={loadingVram || !checkpoint}
+                onClick={handleLoadVram}
+                title="Pre-load selected checkpoint/DiT into GPU VRAM"
+                className="rounded border border-violet-500/40 bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-medium text-violet-200 hover:bg-violet-500/25 disabled:opacity-45"
+              >
+                {loadingVram ? "..." : "Load VRAM"}
+              </button>
+              <button
+                type="button"
                 disabled={freeingVram}
                 onClick={handleFreeVram}
                 title="Unload models & free GPU VRAM (/free)"
                 className="rounded border border-amber-500/35 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-45"
               >
-                {freeingVram ? "..." : "Free VRAM"}
+                {freeingVram ? "..." : "Unload"}
               </button>
               <button
                 type="button"

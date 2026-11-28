@@ -34,7 +34,7 @@ const CORE_NAV_GROUPS = [
   {
     section: "Studios",
     items: [
-      { href: "/studio", label: "Studio", icon: Sparkles },
+      { href: "/studio", label: "Image Studio", icon: Sparkles },
       { href: "/llm-studio", label: "LLM Studio", icon: Bot },
     ],
   },
@@ -70,7 +70,7 @@ function pageTitleForPath(pathname: string): string {
   if (pathname.startsWith("/llm-studio")) return "LLM Studio";
   if (pathname.startsWith("/tpu-cluster")) return "TPU Cluster (v5e-8)";
   if (pathname.startsWith("/vms")) return "GPU Cluster";
-  if (pathname.startsWith("/studio")) return "Studio Workstation";
+  if (pathname.startsWith("/studio")) return "Image Studio";
   if (pathname.startsWith("/models")) return "Models & Drive";
   if (pathname.startsWith("/history")) return "Output Gallery";
   if (pathname.startsWith("/settings")) return "Settings & Vault";

@@ -16,7 +16,7 @@ NODES = ${nodesPayload}
 COMFY_DIR = "/tmp/ComfyUI"
 SITE_OUT = "/tmp/sc_site_packages"
 # Use .pak so Kaggle Datasets stores one single file instead of auto-extracting 20k files & choking on '&' workflow names
-OUT_ARC = "/kaggle/working/comfy_env.pak"
+OUT_ARC = f"/kaggle/working/comfy_env_{PROFILE_ID}.pak"
 SKIP_EXACT = {"torch", "torchvision", "torchaudio", "torchgen", "functorch", "triton", "pip", "wheel", "setuptools", "__pycache__", "pkg_resources", "_distutils_hack"}
 SKIP_DIST_PREFIXES = ("torch-", "torchvision-", "torchaudio-", "torchgen-", "functorch-", "nvidia", "triton-", "pip-", "wheel-", "setuptools-")
 SKIP_REQS = {"torch", "torchvision", "torchaudio"}
@@ -68,6 +68,11 @@ with open(req_file, "w", encoding="utf-8") as wf:
                 wf.write(clean + "\\n")
     if any("Impact-Pack" in n for n, _ in NODES):
         for ex in ("ultralytics", "segment-anything", "piexif", "scikit-image", "opencv-python-headless"):
+            if ex not in seen:
+                seen.add(ex)
+                wf.write(ex + "\\n")
+    if any("GGUF" in n for n, _ in NODES):
+        for ex in ("gguf", "sentencepiece", "protobuf", "accelerate"):
             if ex not in seen:
                 seen.add(ex)
                 wf.write(ex + "\\n")
@@ -143,6 +148,185 @@ subprocess.run([
     "-czf", OUT_ARC, "-C", "/tmp", "ComfyUI", "sc_site_packages",
 ], env=env, check=True)
 print(f"[FastBoot Builder] Ready in {round(time.time() - t0, 1)}s -> {OUT_ARC} ({round(os.path.getsize(OUT_ARC)/(1024**2), 1)} MB)", flush=True)
+`;
+}
+
+export interface ImageDatasetFileSpec {
+  slug: string;
+  category: string;
+  subdir?: string;
+  filename: string;
+  expectedSizeBytes?: number | null;
+  sha256?: string | null;
+  hfRepoId?: string | null;
+  hfFilePath?: string | null;
+  civitaiVersionId?: string | null;
+  directUrl?: string | null;
+}
+
+export interface ImageDatasetBuildSpec {
+  presetId: string;
+  shortLabel: string;
+  family: string;
+  requiredProfile: string;
+  datasetSlugSuffix: string;
+  files: ImageDatasetFileSpec[];
+  hfToken?: string | null;
+  civitaiToken?: string | null;
+}
+
+/**
+ * Generates a 0-GPU CPU Kaggle notebook script that stages ComfyUI image models
+ * via /tmp/sc_img_ds_stage (~57 GB free) and saves clean category folders +
+ * scriptoria_image_manifest.json into /kaggle/working/scriptoria_image_models (<= 19.2 GiB).
+ */
+export function buildImageDatasetPythonCode(spec: ImageDatasetBuildSpec): string {
+  const estTotalGb =
+    spec.files.reduce((acc, f) => acc + (f.expectedSizeBytes || 0), 0) / 1024 ** 3;
+  if (estTotalGb > 19.2) {
+    throw new Error(
+      `Preset '${spec.shortLabel}' estimated at ${estTotalGb.toFixed(2)} GiB exceeds Kaggle's 19.5 GiB output cap. Split into composable packs.`
+    );
+  }
+
+  const safeSpecJson = JSON.stringify({
+    presetId: spec.presetId,
+    shortLabel: spec.shortLabel,
+    family: spec.family,
+    requiredProfile: spec.requiredProfile,
+    datasetSlugSuffix: spec.datasetSlugSuffix,
+    files: spec.files,
+  });
+
+  return `# Scriptoria 0-GPU Image Model Dataset Builder (${spec.shortLabel})
+# Output in /kaggle/working/scriptoria_image_models -> Output tab -> New Dataset
+import hashlib, json, os, shutil, subprocess, sys, time, urllib.request
+
+t0 = time.time()
+SPEC = json.loads(${JSON.stringify(safeSpecJson)})
+HF_TOKEN = ${JSON.stringify(spec.hfToken || "")}
+CIVITAI_TOKEN = ${JSON.stringify(spec.civitaiToken || "")}
+OUT_ROOT = "/kaggle/working/scriptoria_image_models"
+STAGE_TMP = "/tmp/sc_img_ds_stage"
+KAGGLE_MAX_BYTES = int(19.2 * (1024 ** 3))
+
+os.environ["HF_HOME"] = "/tmp/hf_cache"
+os.environ["HF_HUB_CACHE"] = "/tmp/hf_cache/hub"
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+if HF_TOKEN:
+    os.environ["HF_TOKEN"] = HF_TOKEN
+
+os.makedirs(OUT_ROOT, exist_ok=True)
+os.makedirs(STAGE_TMP, exist_ok=True)
+
+print(f"[Image Dataset Builder] Building '{SPEC['shortLabel']}' ({len(SPEC['files'])} file(s), 0 GPU quota)...", flush=True)
+subprocess.run([sys.executable, "-m", "pip", "install", "-q", "huggingface_hub", "hf_transfer"], check=True)
+from huggingface_hub import hf_hub_download
+
+def _working_used_bytes():
+    tot = 0
+    for r, _, fns in os.walk("/kaggle/working"):
+        for fn in fns:
+            fp = os.path.join(r, fn)
+            if os.path.isfile(fp):
+                tot += os.path.getsize(fp)
+    return tot
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(4 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _download_http(url, dst, auth_header=""):
+    req = urllib.request.Request(url, headers={"User-Agent": "Scriptoria-DatasetBuilder/1.0"})
+    if auth_header:
+        req.add_unredirected_header("Authorization", auth_header)
+    with urllib.request.urlopen(req, timeout=180) as resp, open(dst, "wb") as out:
+        shutil.copyfileobj(resp, out, length=4 * 1024 * 1024)
+
+manifest_entries = []
+for idx, item in enumerate(SPEC["files"], 1):
+    cat = str(item["category"]).strip("/")
+    sub = str(item.get("subdir") or "").strip("/")
+    fname = os.path.basename(str(item["filename"]))
+    rel_dir = os.path.join(cat, sub) if sub else cat
+    out_dir = os.path.join(OUT_ROOT, rel_dir)
+    os.makedirs(out_dir, exist_ok=True)
+    final_path = os.path.join(out_dir, fname)
+
+    if os.path.exists(final_path) and os.path.getsize(final_path) > 100_000:
+        print(f"[{idx}/{len(SPEC['files'])}] Already staged: {rel_dir}/{fname}", flush=True)
+    else:
+        est_b = int(item.get("expectedSizeBytes") or 0)
+        used_b = _working_used_bytes()
+        if est_b and (used_b + est_b) > KAGGLE_MAX_BYTES:
+            raise RuntimeError(f"Output cap guard: {round((used_b + est_b)/(1024**3), 2)} GiB > 19.2 GiB limit before {fname}")
+
+        shutil.rmtree(STAGE_TMP, ignore_errors=True)
+        os.makedirs(STAGE_TMP, exist_ok=True)
+        staged_src = None
+        t_f = time.time()
+
+        if item.get("hfRepoId") and item.get("hfFilePath"):
+            print(f"[{idx}/{len(SPEC['files'])}] HF download {item['hfRepoId']}/{item['hfFilePath']} -> /tmp...", flush=True)
+            staged_src = hf_hub_download(
+                repo_id=item["hfRepoId"],
+                filename=item["hfFilePath"],
+                local_dir=STAGE_TMP,
+                token=HF_TOKEN or None,
+            )
+        elif item.get("civitaiVersionId"):
+            c_url = f"https://civitai.com/api/download/models/{item['civitaiVersionId']}"
+            staged_src = os.path.join(STAGE_TMP, fname)
+            print(f"[{idx}/{len(SPEC['files'])}] Civitai download version {item['civitaiVersionId']}...", flush=True)
+            _download_http(c_url, staged_src, f"Bearer {CIVITAI_TOKEN}" if CIVITAI_TOKEN else "")
+        elif item.get("directUrl"):
+            staged_src = os.path.join(STAGE_TMP, fname)
+            print(f"[{idx}/{len(SPEC['files'])}] Direct download {fname}...", flush=True)
+            _download_http(item["directUrl"], staged_src)
+        else:
+            raise RuntimeError(f"Catalog item '{item['slug']}' has no hfRepoId/hfFilePath, civitaiVersionId, or directUrl.")
+
+        actual_sz = os.path.getsize(staged_src)
+        if (_working_used_bytes() + actual_sz) > KAGGLE_MAX_BYTES:
+            raise RuntimeError(f"Actual file size ({round(actual_sz/(1024**3), 2)} GiB) would breach 19.2 GiB Kaggle limit.")
+        shutil.move(staged_src, final_path)
+        shutil.rmtree(STAGE_TMP, ignore_errors=True)
+        shutil.rmtree("/tmp/hf_cache", ignore_errors=True)
+        print(f"[{idx}/{len(SPEC['files'])}] Staged {rel_dir}/{fname} ({round(actual_sz/(1024**3), 2)} GiB) in {round(time.time() - t_f, 1)}s", flush=True)
+
+    sz = os.path.getsize(final_path)
+    digest = _sha256_file(final_path)
+    if item.get("sha256") and digest.lower() != str(item["sha256"]).lower():
+        raise RuntimeError(f"SHA-256 mismatch on {fname}: got {digest}, expected {item['sha256']}")
+    manifest_entries.append({
+        "slug": item["slug"],
+        "category": cat,
+        "subdir": sub,
+        "filename": fname,
+        "relativePath": f"{rel_dir}/{fname}".replace("\\\\", "/"),
+        "sizeBytes": sz,
+        "sha256": digest,
+    })
+
+manifest = {
+    "schemaVersion": 1,
+    "presetId": SPEC["presetId"],
+    "shortLabel": SPEC["shortLabel"],
+    "family": SPEC["family"],
+    "requiredProfile": SPEC["requiredProfile"],
+    "datasetSlugSuffix": SPEC["datasetSlugSuffix"],
+    "createdAtEpoch": int(time.time()),
+    "files": manifest_entries,
+}
+with open(os.path.join(OUT_ROOT, "scriptoria_image_manifest.json"), "w", encoding="utf-8") as mf:
+    json.dump(manifest, mf, indent=2)
+
+tot_gib = round(_working_used_bytes() / (1024 ** 3), 2)
+print(f"[Image Dataset Builder] DONE in {round(time.time() - t0, 1)}s -> {len(manifest_entries)} file(s), {tot_gib} GiB in {OUT_ROOT}", flush=True)
+print(f"[Image Dataset Builder] Next: Output tab -> New Dataset -> name '{SPEC['datasetSlugSuffix']}', then attach in Scriptoria!", flush=True)
 `;
 }
 
