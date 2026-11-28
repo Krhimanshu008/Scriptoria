@@ -406,13 +406,22 @@ export function KaggleVmLauncherDialog({
     }
   }
 
+  function resolveEffectiveProfile(acc: EnrichedKaggleAccount): string {
+    if (isLlmMode) return CANONICAL_LLM_PROFILE_ID;
+    const override = profileOverrides[acc.alias];
+    if (override && !isLlmWorkerProfile(override)) return override;
+    const safeDesired =
+      desiredProfile && !isLlmWorkerProfile(desiredProfile) ? desiredProfile : "IMAGE_CORE";
+    if (matchWorkflowProfile && !acc.isOnline && !acc.isStarting) {
+      return safeDesired;
+    }
+    return !isLlmWorkerProfile(acc.activeProfile) ? acc.activeProfile : safeDesired;
+  }
+
   async function handleBootOne(acc: EnrichedKaggleAccount) {
     setBusyAlias(acc.alias);
     try {
-      const targetProfile = isLlmMode
-        ? CANONICAL_LLM_PROFILE_ID
-        : profileOverrides[acc.alias] ||
-          (matchWorkflowProfile && desiredProfile ? desiredProfile : acc.activeProfile);
+      const targetProfile = resolveEffectiveProfile(acc);
       const ok = await bootKaggleAccount({
         primaryTarget: acc.primaryTarget,
         alias: acc.alias,
@@ -451,10 +460,7 @@ export function KaggleVmLauncherDialog({
     setBusyAlias("__ALL__");
     try {
       for (const acc of offlineList) {
-        const targetProfile = isLlmMode
-          ? CANONICAL_LLM_PROFILE_ID
-          : profileOverrides[acc.alias] ||
-            (matchWorkflowProfile && desiredProfile ? desiredProfile : acc.activeProfile);
+        const targetProfile = resolveEffectiveProfile(acc);
         await bootKaggleAccount({
           primaryTarget: acc.primaryTarget,
           alias: acc.alias,
@@ -617,12 +623,7 @@ export function KaggleVmLauncherDialog({
             </div>
           ) : (
             configuredAccounts.map((acc) => {
-              const effectiveProfile = isLlmMode
-                ? CANONICAL_LLM_PROFILE_ID
-                : profileOverrides[acc.alias] ||
-                  (matchWorkflowProfile && desiredProfile && !acc.isOnline && !acc.isStarting
-                    ? desiredProfile
-                    : acc.activeProfile);
+              const effectiveProfile = resolveEffectiveProfile(acc);
               const pct = Math.min(
                 100,
                 Math.round((acc.remainingSeconds / Math.max(1, acc.totalAllowedSeconds)) * 100)

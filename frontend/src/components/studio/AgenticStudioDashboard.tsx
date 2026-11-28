@@ -345,6 +345,8 @@ function AgenticStudioDashboardInner() {
         open={launcherOpen}
         onOpenChange={setLauncherOpen}
         vms={vms}
+        launcherMode="image"
+        desiredProfile="IMAGE_CORE"
         onTargetSelected={(t) => setSelectedTarget(t, true)}
       />
     </div>
